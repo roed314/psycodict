@@ -268,22 +268,23 @@ def test_random_returns_none_for_a_null_scalar_projection(db, table_factory):
         assert table.random({}, "num") is None
 
 
-def test_random_retries_a_missing_id_before_giving_up(db, table_factory):
+def test_random_retries_a_missing_id_before_giving_up(db, table_factory, monkeypatch):
     """
     The other half of the same branch: an id that really is absent must send the
     loop round again rather than returning None for it.
     """
     table = table_factory()
     table.insert_many([conftest.sample_row(i) for i in range(20)])
-    # everything between the extremes is gone, so most draws miss
     db._execute(
         SQL("DELETE FROM {0} WHERE id > 0 AND id < 19").format(
             Identifier(table.search_table)
         )
     )
     assert (table.min_id(), table.max_id()) == (0, 19)
-    for _ in range(10):
-        assert table.random({}, "num") in (7, 197)
+    draws = iter([7, 0])
+    monkeypatch.setattr("psycodict.searchtable.random.randint", lambda a, b: next(draws))
+    assert table.random({}, "num") == 7
+    assert next(draws, None) is None
 
 
 def test_random_returns_none_for_an_empty_table(empty_table):
