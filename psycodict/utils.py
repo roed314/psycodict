@@ -10,6 +10,7 @@ import os.path
 import sys
 import re
 from collections import defaultdict
+from contextlib import contextmanager
 from pathlib import Path
 
 from psycopg.sql import SQL, Identifier, Placeholder
@@ -253,6 +254,25 @@ class DelayCommit():
                 self.obj.conn.commit()
             if exc_type is not None:
                 self.obj.conn.rollback()
+
+
+@contextmanager
+def refresh_on_rollback(tables):
+    """
+    Refresh each table object in ``tables`` if the block raises.
+
+    Wrap a ``DelayCommit`` in this when the block updates table objects'
+    cached columns or totals ahead of its commit: the ``DelayCommit`` rolls
+    back first, and the refresh then rereads the rolled-back state.
+    ``tables`` may be appended to inside the block.
+    """
+    try:
+        yield
+    except BaseException:
+        for table in tables:
+            table._refresh()
+        raise
+
 
 # Reraise an exception, possibly with a different message, type, or traceback.
 if sys.version_info.major < 3:  # Python 2?
