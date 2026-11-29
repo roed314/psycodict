@@ -2594,10 +2594,11 @@ class PostgresTable(PostgresBase):
 
         OUTPUT:
 
-        A :data:`ReloadPlan` describing the swap: the exact list of base table
-        names whose ``_tmp`` copies belong at the live names, whether the
-        resulting cache companions describe the resulting data, and whether the
-        ids were resorted.  With ``final_swap`` it says what the swap did; with
+        A named tuple ``(tables, stats_valid, ordered)`` describing the swap:
+        the exact list of base table names whose ``_tmp`` copies belong at the
+        live names, whether the resulting cache companions describe the
+        resulting data, and whether the ids were resorted -- the three
+        arguments of the same names that :meth:`reload_final_swap` takes.  With ``final_swap`` it says what the swap did; with
         ``final_swap=False`` it is what the deferred swap must be told.
 
         .. NOTE:
