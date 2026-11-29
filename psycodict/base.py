@@ -11,7 +11,6 @@ the column lists, types and creation statements shared by everything that
 reads or writes them -- and the metadata format version (``META_FORMAT``)
 stamped into ``meta_format``.
 """
-import csv
 import logging
 import re
 import sys
@@ -29,7 +28,7 @@ from psycopg import (
 )
 from psycopg.sql import SQL, Identifier, Placeholder, Literal, Composable
 
-from .encoding import Json
+from .encoding import Json, copy_text_fields
 from .utils import reraise, DelayCommit, QueryLogFilter
 from .validation import (
     InvalidDefinitionError,
@@ -203,6 +202,19 @@ def _meta_cols_types_jsonb_idx(meta_name, fmt=None):
         meta_cols = tuple(col for col in meta_cols if added.get(col, 0) <= fmt)
         meta_jsonb_idx = jsonb_idx(meta_cols, meta_types)
     return meta_cols, meta_types, meta_jsonb_idx
+
+
+def _read_copy_rows(filename, sep="|"):
+    """
+    The rows of a COPY (text format) file such as a metadata export, each a
+    list of COPY-decoded fields (``None`` for ``\\N``).  COPY escapes every
+    newline inside a field, so each line is one row.
+    """
+    with open(filename) as F:
+        lines = F.read().split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    return [copy_text_fields(line, sep) for line in lines]
 
 
 def _meta_table_name(meta_name):
@@ -444,12 +456,26 @@ class PostgresBase():
         ]
 
     def _get_locks(self):
-        return self._execute(SQL(
-            "SELECT t.relname, l.mode, l.pid, age(clock_timestamp(), a.backend_start) "
-            "FROM pg_locks l "
-            "JOIN pg_stat_all_tables t ON l.relation = t.relid JOIN pg_stat_activity a ON l.pid = a.pid "
-            "WHERE l.granted AND t.schemaname <> 'pg_toast'::name AND t.schemaname <> 'pg_catalog'::name"
-        ))
+        """
+        The granted locks on relations in this database's schema.
+
+        Filtered to that schema in SQL, because the caller has only the
+        relation name to go on: a lock on ``other_schema.same_name`` would
+        otherwise be reported as a lock on this schema's ``same_name``, and
+        ``_check_locks`` would refuse a write that nothing is blocking.  Another
+        session's temporary table of the same name does the same thing.
+        Equality with the schema also subsumes the old exclusions of
+        ``pg_toast`` and ``pg_catalog``.
+        """
+        return self._execute(
+            SQL(
+                "SELECT t.relname, l.mode, l.pid, age(clock_timestamp(), a.backend_start) "
+                "FROM pg_locks l "
+                "JOIN pg_stat_all_tables t ON l.relation = t.relid JOIN pg_stat_activity a ON l.pid = a.pid "
+                "WHERE l.granted AND t.schemaname = %s"
+            ),
+            [self._db.schema],
+        )
 
     def _table_locked(self, tablename, types="all"):
         """
@@ -1386,11 +1412,10 @@ class PostgresBase():
         no known format is rejected here, with instructions, rather than
         passed on to COPY to fail cryptically.
         """
-        with open(filename) as F:
-            first = next(csv.reader(F, delimiter=str(sep)), None)
-        if first is None:
+        rows = _read_copy_rows(filename, sep)
+        if not rows:
             return None
-        width = len(first)
+        width = len(rows[0])
         db_cols, _, _ = _meta_cols_types_jsonb_idx(meta_name, self._db._meta_format)
         # width -> the oldest format with that many columns
         widths = {}
@@ -1502,8 +1527,7 @@ class PostgresBase():
         meta_name_sql = Identifier(meta_name)
         meta_name_hist_sql = Identifier(meta_name + "_hist")
 
-        with open(filename, "r") as F:
-            lines = list(csv.reader(F, delimiter=str(sep)))
+        lines = _read_copy_rows(filename, sep)
         if not lines:
             return
         for line in lines:
