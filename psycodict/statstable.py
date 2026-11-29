@@ -407,9 +407,9 @@ class PostgresStatsTable(PostgresBase):
         Does not wait: if a writer holds the lock, its commit will move the
         row anyway, and the value is not recorded.
         """
+        key, values = self.table._stats_recorder_key()
         cur = self._execute(
-            SQL("SELECT pg_try_advisory_xact_lock_shared(hashtext('psycodict.stats'), hashtext(%s))"),
-            [self.search_table],
+            SQL("SELECT pg_try_advisory_xact_lock_shared({0})").format(key), values
         )
         if not cur.fetchone()[0]:
             return False

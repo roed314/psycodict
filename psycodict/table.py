@@ -1230,10 +1230,22 @@ class PostgresTable(PostgresBase):
         touching a counts or stats relation in the same transaction: a reader
         holding the shared side may be waiting on that relation.
         """
+        key, values = self._stats_recorder_key()
         self._execute(
-            SQL("SELECT pg_advisory_xact_lock(hashtext('psycodict.stats'), hashtext(%s))"),
-            [self.search_table],
-            silent=True,
+            SQL("SELECT pg_advisory_xact_lock({0})").format(key), values, silent=True
+        )
+
+    def _stats_recorder_key(self):
+        """
+        The key of the lock in :meth:`_lock_stats_recorders`, as SQL and its
+        parameters.
+
+        Advisory locks are per database, not per schema, so the key names the
+        table by its schema-qualified name.
+        """
+        return (
+            SQL("hashtext('psycodict.stats'), hashtext(quote_ident(%s) || '.' || quote_ident(%s))"),
+            [self._db.schema, self.search_table],
         )
 
     def _break_stats(self):

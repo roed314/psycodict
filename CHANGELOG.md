@@ -474,7 +474,9 @@ hardening standalone use; the highlights:
   the other schema counted as present, `_all_tablenames` listed the name
   twice, and a lock on the other schema's copy refused a write to this one.
   Every one is now filtered to the selected schema, which is bound as a value
-  rather than interpolated. The schema goes into `search_path` as one quoted
+  rather than interpolated, and the advisory lock that orders cache recording
+  against writes is keyed by the schema-qualified table name, since advisory
+  locks span schemas. The schema goes into `search_path` as one quoted
   identifier rather than as text (a `search_path` is a comma-separated list,
   in which a name needing quotes is parsed rather than used), `pg_temp` is
   named after it so a temporary relation cannot shadow a real one, and

@@ -324,3 +324,66 @@ def test_a_database_in_another_schema_sees_only_its_own(two_schemas, config):
         assert set(db.tablenames) - set(other.tablenames) == set(db.tablenames)
     finally:
         other.conn.close()
+
+
+# ---------------------------------------------------------------------------
+# statistics in a schema with a same-named public table
+# ---------------------------------------------------------------------------
+
+ODD = 'psycodict odd "schema", x.y'
+
+
+@pytest.fixture
+def shadowed_pair(db, config):
+    """
+    A search table in ``ODD`` and a same-named, much larger one in ``public``,
+    each with a collated text column, both analyzed.
+    """
+    import uuid
+
+    import conftest
+
+    name = "test_%s" % uuid.uuid4().hex[:12]
+    db._execute(SQL("CREATE SCHEMA IF NOT EXISTS {0}").format(Identifier(ODD)))
+    other = PostgresDatabase(config=config, schema=ODD, create=True)
+    try:
+        pairs = []
+        for handle, nrows in [(other, 200), (db, 3000)]:
+            handle.create_table(name, conftest.COLUMNS, label_col="label", sort=["n"])
+            table = handle[name]
+            table.add_column("coll", 'text COLLATE "C"')
+            table.insert_many(
+                [dict(conftest.sample_row(i), coll="v%d" % (i % 3)) for i in range(nrows)]
+            )
+            handle._execute(SQL("ANALYZE {0}").format(Identifier(name)))
+            pairs.append(table)
+        yield pairs
+    finally:
+        if name in db.tablenames:
+            db.drop_table(name, force=True)
+        other.conn.close()
+        db._execute(SQL("DROP SCHEMA IF EXISTS {0} CASCADE").format(Identifier(ODD)))
+
+
+def test_approx_most_common_reads_the_selected_schema(shadowed_pair):
+    mine, public = shadowed_pair
+    common = dict(mine.stats._approx_most_common("coll", 3))
+    assert common.keys() == {"v0", "v1", "v2"}
+    assert sum(common.values()) == pytest.approx(200, rel=0.25)
+    decoy = dict(public.stats._approx_most_common("coll", 3))
+    assert sum(decoy.values()) == pytest.approx(3000, rel=0.25)
+
+
+def test_the_stats_recorder_lock_is_per_schema(shadowed_pair):
+    """
+    A writer holding the recorder lock on ``public.same_name`` does not stop a
+    reader recording a count for ``<schema>.same_name``.
+    """
+    from psycodict.utils import DelayCommit
+
+    mine, public = shadowed_pair
+    mine._execute(SQL("SET lock_timeout = '5s'"))
+    generation = mine.stats._cache_generation()
+    with DelayCommit(public):
+        public._lock_stats_recorders()
+        assert mine.stats._may_record(generation)
