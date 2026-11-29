@@ -9,7 +9,8 @@ import datetime
 import math
 import numbers
 from collections.abc import Mapping
-from psycopg.adapt import Dumper
+from psycopg import ProgrammingError
+from psycopg.adapt import Dumper, PyFormat, Transformer
 try:
     try:
         # this fails in sage 9.3
@@ -239,15 +240,30 @@ class ArrayDumper(Dumper):
 
 def _array_element_types(seq, types):
     """
-    Add the types of the non-``None`` entries of a possibly nested list to
-    the set ``types``, flattening exactly as psycopg does when it decides
-    which dumper an array's elements get.
+    Map, in the dict ``types``, each type among the non-``None`` entries of a
+    possibly nested list to its last entry of that type, flattening exactly
+    as psycopg does when it decides which dumper an array's elements get.
     """
     for item in seq:
         if isinstance(item, list):
             _array_element_types(item, types)
         elif item is not None:
-            types.add(type(item))
+            types[type(item)] = item
+
+
+def _dump_alike(items, context):
+    """
+    Whether psycopg dumps each of ``items`` with the same Postgres oid, which
+    is its condition for accepting them together in one array.
+    """
+    tx = Transformer(context)
+    oids = set()
+    for item in items:
+        try:
+            oids.add(tx.get_dumper(item, PyFormat.AUTO).oid)
+        except ProgrammingError:
+            return False
+    return len(oids) == 1
 
 
 def _as_ints(seq):
@@ -263,7 +279,7 @@ def _as_ints(seq):
     ]
 
 
-def homogenize_int_arrays(value):
+def homogenize_int_arrays(value, context=None):
     """
     Return ``value`` with the entries of an all-integer list made into
     Python ints, if they are not all of one type already.
@@ -278,11 +294,11 @@ def homogenize_int_arrays(value):
     each source produced, so psycodict makes them agree rather than making
     the query fail.
 
-    Only lists that mix an integer type psycopg does not know natively into
-    an otherwise integral list are touched, so this changes the behaviour of
-    no query that worked before:
+    Only integral lists that psycopg would refuse are touched, so this
+    changes the behaviour of no query that worked before:
 
-    - a list of a single type dumps fine as it is, whatever that type is;
+    - a list whose types psycopg dumps with one oid is sent as it is, as that
+      type: numpy's ``int64`` and psycopg's ``Int8`` make a ``bigint[]``;
     - a list holding anything non-integral is left for psycopg to judge;
     - ``bool`` is integral to Python but not to Postgres, so a list holding
       one is left alone;
@@ -293,6 +309,9 @@ def homogenize_int_arrays(value):
     INPUT:
 
     - ``value`` -- anything that might be passed to Postgres as a value
+    - ``context`` -- the connection or cursor ``value`` will be bound on, whose
+      dumpers decide which types psycopg dumps alike (default: psycopg's
+      global adapters)
 
     OUTPUT:
 
@@ -341,7 +360,7 @@ def homogenize_int_arrays(value):
     """
     if not isinstance(value, list):
         return value
-    types = set()
+    types = {}
     _array_element_types(value, types)
     if len(types) < 2:
         # One type (or an array of nothing but NULLs): psycopg is content.
@@ -353,6 +372,8 @@ def homogenize_int_arrays(value):
     if all(issubclass(typ, int) for typ in types):
         # psycopg understands all of these; whatever it makes of the
         # mixture, it is not ours to second-guess.
+        return value
+    if _dump_alike(types.values(), context):
         return value
     return _as_ints(value)
 
@@ -383,7 +404,7 @@ def _map_changed(params, func):
     return params if out is None else out
 
 
-def homogenize_values(values, values_list=False):
+def homogenize_values(values, values_list=False, context=None):
     """
     Return the values of a query with every mixed-type integer array in them
     made homogeneous by :func:`homogenize_int_arrays`.
@@ -396,6 +417,7 @@ def homogenize_values(values, values_list=False):
       collections instead, one per row of a multi-row insert.
     - ``values_list`` -- boolean (default ``False``); whether ``values`` is a
       sequence of rows rather than the values of one statement
+    - ``context`` -- passed on to :func:`homogenize_int_arrays`
 
     OUTPUT:
 
@@ -419,8 +441,8 @@ def homogenize_values(values, values_list=False):
     if not values:
         return values
     if values_list:
-        return _map_changed(values, homogenize_values)
-    return _map_changed(values, homogenize_int_arrays)
+        return _map_changed(values, lambda row: homogenize_values(row, context=context))
+    return _map_changed(values, lambda item: homogenize_int_arrays(item, context))
 
 
 class Json():

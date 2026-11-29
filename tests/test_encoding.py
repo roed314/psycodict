@@ -10,6 +10,7 @@ exercised on plain Python objects and strings.
 import datetime
 import json
 
+import psycopg
 import pytest
 
 import psycodict.encoding
@@ -683,6 +684,42 @@ def test_homogenize_keeps_the_oid_psycopgs_wrappers_ask_for(wrapper):
 
     value = [getattr(psycopg.types.numeric, wrapper)(1), 2]
     assert homogenize_int_arrays(value) is value
+
+
+def test_homogenize_keeps_arrays_whose_types_psycopg_dumps_alike():
+    # Integer types that are not ints can still agree with each other, or
+    # with a wrapper, on the Postgres type; psycopg accepts such an array and
+    # sends it as that type, which converting to ints would replace.
+    from psycopg.adapt import AdaptersMap
+    from psycopg.types.numeric import Int8, Int8Dumper
+
+    adapters = AdaptersMap(psycopg.adapters)
+    adapters.register_dumper(FakeInteger, Int8Dumper)
+    value = [FakeInteger(1), Int8(2)]
+    assert homogenize_int_arrays(value, adapters) is value
+    # whereas a plain int this small is sent as a smallint, which disagrees
+    assert homogenize_int_arrays([FakeInteger(1), 2], adapters) == [1, 2]
+
+
+@pytest.mark.parametrize("value", [
+    lambda np, Int8: [np.int64(1), Int8(2)],
+    lambda np, Int8: [np.int64(1), np.uint32(2)],
+    lambda np, Int8: [[np.int64(1)], [None, Int8(2)]],
+], ids=["int64-Int8", "int64-uint32", "nested"])
+def test_homogenize_keeps_numpy_arrays_psycopg_accepts(value):
+    np = pytest.importorskip("numpy")
+    from psycopg.types.numeric import Int8
+
+    value = value(np, Int8)
+    assert homogenize_int_arrays(value) is value
+
+
+def test_homogenize_converts_numpy_mixed_with_ints():
+    np = pytest.importorskip("numpy")
+
+    out = homogenize_int_arrays([np.int64(1), 2])
+    assert out == [1, 2]
+    assert {type(x) for x in out} == {int}
 
 
 def test_homogenize_values_fixes_every_parameter():

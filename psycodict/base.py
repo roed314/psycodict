@@ -342,7 +342,7 @@ class PostgresBase():
         # psycopg refuses an array whose entries are integers of more than one
         # type, which a caller assembling one from several sources (Sage
         # integers from one, Python ints from another) produces easily.
-        values = homogenize_values(values, values_list)
+        values = homogenize_values(values, values_list, self.conn)
 
         try:
             cur = self._db._cursor(buffered=buffered)

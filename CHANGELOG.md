@@ -146,8 +146,9 @@ hardening standalone use; the highlights:
   made homogeneous before it is bound, instead of failing with psycopg's
   `DataError: cannot dump lists of mixed types`. Nested arrays count as one
   array, as they do in Postgres. Values that psycopg handles on its own,
-  including its `Int2`/`Int4`/`Int8`/`IntNumeric` oid wrappers and anything
-  holding a `bool`, are untouched.
+  including mixtures it dumps as one Postgres type (numpy's `int64` with
+  psycopg's `Int8`), its `Int2`/`Int4`/`Int8`/`IntNumeric` oid wrappers and
+  anything holding a `bool`, are untouched.
 - Statistics and counts no longer accumulate duplicate rows, and `refresh_stats`
   converges. (#97)
 - Sage-free statistics, fresh-database bootstrap (`create=True`), and jsonb

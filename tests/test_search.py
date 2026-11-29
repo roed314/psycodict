@@ -501,6 +501,20 @@ def test_array_of_several_integer_types_when_nested(table_factory):
     assert table.search({"grid": [[3, 4], [FakeInteger(5), 6]]}, "n", limit=5) == [3]
 
 
+def test_array_of_integer_types_psycopg_dumps_alike(table_factory):
+    # numpy's int64 and uint32 and psycopg's Int8 all dump as bigint, so
+    # psycopg sends these arrays as a bigint[] as they stand, which the
+    # operator needs.  Int8 comes first because psycopg dumps every entry with
+    # the dumper of the type it meets last, and Int8's can reject a numpy int.
+    np = pytest.importorskip("numpy")
+    from psycopg.types.numeric import Int8
+
+    table = table_factory(columns=[("n", "integer"), ("vec", "bigint[]")], label_col=None)
+    table.insert_many([{"n": 1, "vec": [1, 2]}])
+    for value in ([Int8(1), np.int64(2)], [np.int64(1), np.uint32(2)]):
+        assert table.lucky({}, projection="n", raw="vec @> %s", raw_values=[value]) == 1
+
+
 def test_array_containedin(filled_table):
     assert filled_table.search({"vec": {"$containedin": [0, 1, 2]}}, "n", limit=5) == [0, 1]
 
