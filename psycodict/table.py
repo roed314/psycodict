@@ -23,7 +23,7 @@ from psycopg.sql import SQL, Identifier, Placeholder, Literal
 
 from .encoding import Json, check_copy_sep, copy_dumps
 from .base import PostgresBase, _meta_table_name
-from .utils import DelayCommit, IdentifierWrapper, LockError
+from .utils import DelayCommit, IdentifierWrapper, LockError, refresh_on_rollback
 from .base import (
     _meta_cols_types_jsonb_idx,
     jsonb_idx,
@@ -2371,9 +2371,10 @@ class PostgresTable(PostgresBase):
 
         The total in ``meta_tables`` is recounted, and this table object (and
         the one the database holds, if different) is refreshed in place to the
-        restored table's columns and total.  The refresh happens before an
-        enclosing ``DelayCommit`` commits, so a caller that rolls back must
-        refresh again, as ``reload_all_revert`` does.
+        restored table's columns and total.  If the swap fails, this object is
+        refreshed after the rollback.  The refresh happens before an enclosing
+        ``DelayCommit`` commits, so a caller that rolls back must refresh
+        again, as ``reload_all_revert`` does.
         """
         if self._table_exists(self.search_table + "_tmp"):
             print(
@@ -2387,7 +2388,8 @@ class PostgresTable(PostgresBase):
                 raise ValueError("No old tables available to revert from.")
         elif not self._table_exists("%s_old%s" % (self.search_table, backup_number)):
             raise ValueError("Backup %s does not exist" % backup_number)
-        with DelayCommit(self, silence=True):
+        # _set_total updates the cached total before its own UPDATE runs.
+        with refresh_on_rollback([self]), DelayCommit(self, silence=True):
             old = "_old" + str(backup_number)
             tables = []
             for suffix in ["", "_stats", "_counts"]:

@@ -52,7 +52,7 @@ from .validation import (
 )
 from .grants import GRANT_ACTIONS, GrantPolicy
 from .searchtable import PostgresSearchTable
-from .utils import DelayCommit, safe_child_path
+from .utils import DelayCommit, refresh_on_rollback, safe_child_path
 
 # The registry of metadata-format migrations.  Entry N describes the step
 # from format N-1 to format N; MetadataFormats.md has the checklist a new
@@ -2298,21 +2298,16 @@ SELECT table_name, row_estimate, total_bytes, index_bytes, toast_bytes,
         if not data_folder.is_dir():
             raise ValueError("The path {} is not a directory".format(data_folder))
 
+        # reload_revert refreshes each object to its backup before the
+        # transaction commits; a rollback puts the tables back.
         attempted = []
-        try:
-            with DelayCommit(self, silence=True):
-                for tablename in self.tablenames:
-                    searchfile = data_folder / (tablename + ".txt")
-                    if not searchfile.exists():
-                        continue
-                    attempted.append(tablename)
-                    self[tablename].reload_revert()
-        except BaseException:
-            # reload_revert refreshes each object to its backup before the
-            # transaction commits; the rollback put the tables back.
-            for tablename in attempted:
-                self[tablename]._refresh()
-            raise
+        with refresh_on_rollback(attempted), DelayCommit(self, silence=True):
+            for tablename in self.tablenames:
+                searchfile = data_folder / (tablename + ".txt")
+                if not searchfile.exists():
+                    continue
+                attempted.append(self[tablename])
+                attempted[-1].reload_revert()
 
     def cleanup_all(self):
         """

@@ -11,11 +11,12 @@ Row counts are always established with ``search`` or with a non-empty query.
 no write path updates unless ``stats.saving`` is on; see
 ``test_count_with_empty_query_matches_number_of_rows`` for that bug.
 """
+import psycopg
 import pytest
 from psycopg import IntegrityError
 from psycopg.sql import SQL, Identifier
 
-from conftest import sample_row
+from conftest import _connection_kwargs, sample_row
 from psycodict.utils import DelayCommit
 
 
@@ -566,6 +567,28 @@ def test_reload_revert_recounts_the_total(db, filled_table, tmp_path):
     assert db[name].count() == 100
     total = db._execute(SQL("SELECT total FROM meta_tables WHERE name = %s"), [name]).fetchone()[0]
     assert total == 100
+
+
+def test_a_failed_reload_revert_leaves_the_table_object_as_rolled_back(db, filled_table, tmp_path):
+    # Another session holding the meta_tables row makes the recount's UPDATE
+    # time out, after the cached total was set to the backup's.  The caller
+    # here is the pre-reload object, not the one db.tables holds.
+    name = filled_table.search_table
+    _reload_from_snapshot(db, filled_table, tmp_path)
+    other = psycopg.connect(**_connection_kwargs())
+    try:
+        other.execute("SELECT 1 FROM meta_tables WHERE name = %s FOR UPDATE", [name])
+        db._execute(SQL("SET lock_timeout = '100ms'"))
+        try:
+            with pytest.raises(psycopg.errors.LockNotAvailable):
+                filled_table.reload_revert()
+        finally:
+            db._execute(SQL("RESET lock_timeout"))
+    finally:
+        other.close()
+    assert filled_table.count() == 200
+    assert db[name].count() == 200
+    assert _num_rows(filled_table) == 200
 
 
 def test_reload_revert_restores_the_column_list(db, filled_table, tmp_path):
