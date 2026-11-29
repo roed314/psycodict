@@ -70,7 +70,22 @@ creates goes there, every relation it looks for is looked for there, and every
 catalog query is filtered to it, so a relation of the same name in another
 schema is neither mistaken for one of these nor merged with it.  The schema is
 pinned in each connection's `search_path`, including replacement connections
-after a reconnect.
+after a reconnect, as one quoted identifier (a `search_path` is a
+comma-separated *list*, so a name that needs quoting must not be written to it
+as text).  psycodict names `pg_temp` explicitly *after* it, so that a temporary
+relation cannot shadow `meta_tables` or a search table, and leaves `pg_catalog`
+unnamed, which is what keeps it ahead of both so the built-in types and
+functions stay reachable.  The effective order is therefore `pg_catalog`, the
+selected schema, `pg_temp`.
+
+The schema must already exist: psycodict never creates one, and `create=True`
+bootstraps the meta tables *within* it.  The connecting role needs `USAGE` on
+it, and `CREATE` to make any relation there.  PostgreSQL silently ignores a
+`search_path` entry naming a schema that is missing or not accessible, so
+psycodict checks `current_schema()` after setting it and refuses to connect
+rather than operate somewhere nobody chose.  One name cannot be selected at all:
+`$user`, which PostgreSQL substitutes with the connecting role's name even when
+quoted, is rejected by the constructor.
 
  * **`meta_tables`** — one row per search table, holding `name`, `sort`, `count_cutoff`, `id_ordered`, `out_of_order`, `stats_valid`, `label_col`, `total`, `important` and `include_nones`.  This is the source of truth psycodict reads on connection to reconstruct each table object.
  * **`meta_indexes`** and **`meta_constraints`** — one row per index / constraint, recording how to rebuild it.  `reload` and `restore_indexes` rebuild from these rows, **not** from whatever is physically on the table (see [reload](#reload)).
@@ -118,11 +133,27 @@ These mutate the live table directly.  They are convenient for small edits; for 
 
 **Statistics invalidation.**  Any write that can change the data calls `_break_stats`, which sets `meta_tables.stats_valid = false` so that cached statistics are known to be stale.  If the table has `saving` on and you left `restat=True`, statistics are refreshed at the end of the call; otherwise they are simply marked invalid.
 
+Inserting rows (and updating a sort-key column) also calls `_break_order`, setting `out_of_order = true` to record that the `id` order no longer matches `sort`; `delete` leaves the order flag alone.
+
+### What `stats_valid` promises
+
 `stats_valid` is enforced rather than merely recorded: while it is false, a
 cached nonempty-query count, distinct count, minimum, maximum or sum reports a
 miss, and the method computes the answer instead of returning the stored one.
 The empty-query `total` is the exception, since it is maintained on every write
 and so stays exact.
+
+The promise is made by the database, not by the process making it.  Each of
+those lookups tests `meta_tables.stats_valid` **in the same `SELECT`** that
+reads the cached row, so a cached answer can only be served under a snapshot
+that says the cache is valid; a table object's `_stats_valid` attribute is
+advisory, and correctness never rests on it.  That is what makes the flag hold
+in a deployment running several webserver processes: one process's
+`restat=False` write stops every other process from serving the affected
+counts, without any of them being told.  For the same reason `count()` on an
+empty query answers from `meta_tables.total` rather than from the copy its
+table object was built with, which is a single-row metadata lookup and not a
+scan.
 
 `column_counts`, `numstats` and `null_counts` are the other exception, and a
 caveat worth knowing.  The line is what a cache miss costs: the counts above
@@ -132,22 +163,85 @@ column.  Making them miss while the table is invalid would rebuild on every
 call and never converge, since only `refresh_stats()` restores the flag, so
 they read what is recorded.  A value recorded before an unrefreshed write is
 therefore still reported by them; run `refresh_stats()` after a write you did
-not `restat`.  The flag goes back to true only in `refresh_stats()`, inside
-the transaction that rebuilt the caches, so a refresh that fails part-way leaves
-the table marked invalid rather than claiming a cache it does not have.
-Refreshing a `_tmp` copy does not validate the live table.
+not `restat`.
+
+The flag goes back to true only in `refresh_stats()`, inside the transaction
+that rebuilt the caches, so a refresh that fails part-way leaves the table
+marked invalid rather than claiming a cache it does not have; a rollback
+likewise leaves the stored flag false whatever the Python object was left
+saying.  Refreshing a `_tmp` copy does not validate the live table.
+
+A live `refresh_stats()` claims the table's `meta_tables` row at the start, by
+marking it invalid, and holds that row lock for the whole rebuild.  Every
+library write marks the same row, so a write that overlaps a refresh waits for
+it, and the result is one of the two orderings rather than a race: either the
+write went first and its rows are in the caches the refresh commits, or the
+refresh went first and the write's invalidation lands after it, leaving the
+table invalid.
+
+A count or statistic computed on a cache miss is recorded in a later
+transaction than the one that computed it, so recording checks that no write
+has committed in between: the value is stored only if the `meta_tables` row's
+`xmin` is the one read before computing (every write updates that row, and a
+committed `UPDATE` always changes `xmin`, even when an invalidation and a
+refresh leave the flag where it was).  The check and the recording hold the
+shared side of a per-table advisory lock that every flag transition takes
+exclusively, so no write commits between them; a reader that finds the lock
+taken skips recording rather than waiting.
+
+### Which operations set it, and to what
+
+Every write and swap makes its validity transition **in the same transaction as
+the data change or rename**, so the flag and the relations cannot come apart:
+
+| operation | leaves `stats_valid` |
+| --- | --- |
+| `insert_many`, `upsert`, `update`, `delete`, `copy_from`, in-place `update_from_file` | false, then true if `saving` and `restat` refreshed the caches |
+| non-inplace `update_from_file`, `rewrite` | true iff `saving` and `restat` (which is exactly when the rebuilt `_tmp` counts and stats are swapped in with the data) |
+| `reload`, `reload_all` | true iff `saving` and either `restat` (which rebuilds loaded cache files too), or both a `countsfile` and a `statsfile` were supplied, the `metafile`, if any, does not record `stats_valid` false, and the ids were neither assigned nor renumbered |
+| staged commit, `staged_force_swap` | false — the staged counts and stats tables are empty, not refreshed |
+| `reload_revert` | false |
+| `refresh_stats()` on the live table | true |
+
+`reload_final_swap` and `_swap_in_tmp` take the intended state as a
+`stats_valid=` argument, defaulting to false.  Nothing inherits the old live
+table's flag, which was a fact about data that is no longer there.
+
+A deferred final swap (`reload` with `final_swap=False`, which is how
+`reload_all` runs every reload before any swap) must finalize what its reload
+prepared rather than working it out again afterwards: `reload` returns a
+`ReloadPlan` giving the exact list of base names whose `_tmp` copies belong at
+the live names, the `stats_valid` the swap should write, and whether the ids
+were resorted.  Pass those three to `reload_final_swap`.  The distinction is not
+academic — a saving table's `reload` prepares *both* cache companions whatever
+files it was given, refreshing them when one is missing, so a swap list
+reconstructed from the input filenames can name fewer relations than were
+prepared, stranding a refreshed companion under `_tmp` and leaving the old live
+one paired with new data.  `stats_valid` is true only when both companions are
+in the list actually being swapped and were either loaded for this search file
+or rebuilt from its `_tmp` data.
+
+Two consequences worth spelling out.  A `metafile` carries a `stats_valid`
+column, and it can only veto: the file records what was true of the table it
+was exported from, at export time, so a false there keeps cache files exported
+alongside it from being marked valid on load, but a true cannot vouch for
+relations this reload did not load or rebuild.  And `reload_revert` clears the
+flag because a backup carries no validity bit of its own — `meta_tables` has
+one row and it stayed with the live name — so a backup taken while the table was
+invalid could otherwise come back under a flag that had since been set true; it
+also recounts the total for the same reason.
 
 The replacement paths — `reload`, `rewrite`, a non-inplace `update_from_file`,
 and the staged swap — decide the flag in one place, in the same transaction as
 the swap.  The table ends up valid only when the counts and stats that go live
 were built from the data that goes live with them: either recomputed here
 (`restat`, on a table with `saving` on) or supplied whole by the export
-(`reload` given **both** `countsfile` and `statsfile`).  Anything else — a
-`restat=False` write, a partial cache set, companions that were merely cloned
-or left in place beside replaced rows — is marked invalid.  A `metafile`
-carries a `stats_valid` of its own describing the database it was exported
-from; it does not vouch for caches the reload did not install, and is
-overridden to false with a message when it disagrees.
+(`reload` given **both** `countsfile` and `statsfile`, and loading them —
+which also needs `saving`, since that is what puts the companions in the
+swap; a reload handed cache files it will not load says so rather than
+dropping them silently).  Anything else — a `restat=False` write, a partial
+cache set, companions that were merely cloned or left in place beside
+replaced rows — is marked invalid.
 
 Bulk paths also run PostgreSQL's own `ANALYZE`, which is a different thing from
 psycodict's statistics: a freshly loaded relation has no planner statistics
@@ -196,6 +290,15 @@ one that is not rebuilt always marks the table out of order; there is no way to
 tell that it did not move a sort key.  A staged write is not allowed to rebuild
 inside the staged context, but it carries that fact through the commit, so the
 swapped-in table is marked out of order and `resort()` afterwards puts it right.
+
+A `metafile` replaces the order flags and the sort together, so a reload
+carrying one numbers the rows by the sort *that file* installs, not the one it
+is replacing.  A metafile asking for `id_ordered = true` with
+`out_of_order = false` and no sort is refused: there would be nothing for
+ascending `id` to follow, so the flags would assert an invariant that cannot
+hold.  The check runs before anything is rebuilt or swapped, so the live table
+is left untouched.  To remove a sort, let the metafile record
+`id_ordered = false` as well.
 
 `scripts/audit_id_order.py` checks the flag against reality: it streams each
 `id_ordered` table in sort order and reports `OK`, `MISMATCH` or an error
@@ -308,7 +411,7 @@ Every search table has two companion tables:
 
 ## Operational tips
 
- * **`db.show_locks()`** prints every lock currently held on any table — name, mode, pid and age.  This is how you find the process id to kill when a write raised `LockError`.
+ * **`db.show_locks()`** prints every lock currently held on a table in this database's schema — name, mode, pid and age.  This is how you find the process id to kill when a write raised `LockError`.  A lock on a same-named table in another schema is not shown, and does not block anything done here.
  * **`table.analyze(query, projection=1, limit=1000, sort=None, explain_only=False)`** prints the SQL it would run and its `EXPLAIN ANALYZE` plan (or just `EXPLAIN`, with `explain_only=True`).  Use it when tuning indexes for a slow search.
  * **Slow-query logging** is configured in `config.ini`: `[logging] slowcutoff` (seconds, default `0.1`) and `slowlogfile` (default `slow_queries.log`).  Any statement slower than `slowcutoff` is logged with its interpolated SQL; slow searches additionally log a `Replicate with db.table.analyze(...)` hint so you can reproduce them.
  * On **PostgreSQL 18+** a `reload` or `update_from_file` prints a harmless warning like `Constraint of ... with name ..._id_not_null does not end with the suffix _tmp` during the swap — Postgres now catalogs `NOT NULL` as a named constraint that the swap logic does not recognize.  The constraint is preserved; the warning can be ignored.

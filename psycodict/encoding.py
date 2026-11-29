@@ -7,6 +7,7 @@ import binascii
 import json
 import datetime
 import math
+import re
 from psycopg.adapt import Dumper
 try:
     try:
@@ -622,6 +623,44 @@ def copy_dumps(inp, typ, recursing=False, *, sep="|"):
         # escaped every literal tab, so no raw tab remains in ``out``.
         out = out.replace(sep, "\\" + sep)
     return out
+
+
+_COPY_ESCAPE = re.compile(r"\\(?:([0-7]{1,3})|x([0-9A-Fa-f]{1,2})|(.))", re.S)
+_COPY_CONTROL = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
+
+
+def _copy_unescape(m):
+    octal, hexa, char = m.groups()
+    if octal is not None:
+        return chr(int(octal, 8))
+    if hexa is not None:
+        return chr(int(hexa, 16))
+    return _COPY_CONTROL.get(char, char)
+
+
+def copy_text_fields(line, sep="|"):
+    """
+    Split one line of a COPY (text format) file into its fields, decoding
+    COPY's backslash escapes, so each field is the text COPY FROM would hand
+    to the column's input function.  A ``\\N`` field becomes ``None``.
+
+    INPUT:
+
+    - ``line`` -- one row, without its line terminator
+    - ``sep`` -- the column separator the file was written with
+    """
+    raw = []
+    start = i = 0
+    while i < len(line):
+        if line[i] == "\\":
+            i += 2
+        elif line[i] == sep:
+            raw.append(line[start:i])
+            start = i = i + 1
+        else:
+            i += 1
+    raw.append(line[start:])
+    return [None if f == "\\N" else _COPY_ESCAPE.sub(_copy_unescape, f) for f in raw]
 
 
 def _copy_dumps(inp, typ, recursing):
