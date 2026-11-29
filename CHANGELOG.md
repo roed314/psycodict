@@ -415,10 +415,12 @@ hardening standalone use; the highlights:
   take the intended state as an argument and write it with the renames:
   true when the counts and stats arriving at the live names were rebuilt or
   loaded for the data arriving with them, false when the old cache companions
-  are kept. A `metafile`'s own `stats_valid` is overruled by what the swap
-  actually did, `reload_revert` invalidates (a backup carries no validity bit
-  of its own) and also recounts the total, and nothing inherits the old live
-  table's flag.
+  are kept. A `metafile`'s own `stats_valid` can veto but not vouch: a false
+  there keeps cache files loaded alongside it invalid, and an explicit
+  `restat=True` now rebuilds loaded cache files rather than skipping the
+  refresh when both are present. `reload_revert` invalidates (a backup carries
+  no validity bit of its own) and also recounts the total, and nothing inherits
+  the old live table's flag.
 - **`reload` returns what it prepared, and `reload_all` finalizes that.**
   `reload_all` runs every reload before any swap, and built each deferred
   swap's list of relations from the files in the input folder. That is not the

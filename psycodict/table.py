@@ -2021,7 +2021,7 @@ class PostgresTable(PostgresBase):
                 SQL("ANALYZE {0}").format(Identifier(table + suffix)), silent=True
             )
 
-    def _reload_stats_valid(self, tables, countsfile, statsfile, restat):
+    def _reload_stats_valid(self, tables, countsfile, statsfile, restat, metafile=None, sep="|"):
         """
         Whether a reload leaves the live counts and stats describing the live
         data.
@@ -2040,21 +2040,26 @@ class PostgresTable(PostgresBase):
         input filenames, so the check is made against the list rather than
         against the arguments that suggested it.
 
-        And they have to *describe the new data*: either the caller supplied
-        both files alongside the search file, which gets the same trust the
-        search file itself gets, or ``restat`` rebuilt them from the loaded
-        ``_tmp`` data.  Failing both, what is swapped in is an empty clone
-        (nothing lost, but nothing vouched for either) or, if some earlier
-        operation left a ``_tmp`` copy behind, a relation this reload never
-        wrote.  Without ``saving``, no companions are swapped at all.
+        And they have to *describe the new data*: either ``restat`` rebuilt
+        them from the loaded ``_tmp`` data, or the caller supplied both files
+        alongside the search file, which gets the same trust the search file
+        itself gets -- unless ``metafile`` records ``stats_valid`` false.  An
+        export of an invalid table carries its stale cache rows along with
+        that false, and loading them is not rebuilding them.  Failing both,
+        what is swapped in is an empty clone (nothing lost, but nothing
+        vouched for either) or, if some earlier operation left a ``_tmp`` copy
+        behind, a relation this reload never wrote.  Without ``saving``, no
+        companions are swapped at all.
 
         INPUT:
 
         - ``tables`` -- the exact list of base table names this reload will
           hand to :meth:`reload_final_swap`
-        - ``countsfile``, ``statsfile`` -- as passed to :meth:`reload`
+        - ``countsfile``, ``statsfile``, ``metafile`` -- as passed to
+          :meth:`reload`
         - ``restat`` -- as passed to :meth:`reload`, before or after its
           ``None`` is resolved; both give the same answer
+        - ``sep`` -- the separator used in ``metafile``
         """
         if not self.stats.saving:
             return False
@@ -2062,7 +2067,25 @@ class PostgresTable(PostgresBase):
             return False
         if restat is None:
             restat = countsfile is None or statsfile is None
-        return bool(restat or (countsfile is not None and statsfile is not None))
+        if restat:
+            return True
+        if countsfile is None or statsfile is None:
+            return False
+        return self._metafile_stats_valid(metafile, sep) is not False
+
+    def _metafile_stats_valid(self, metafile, sep="|"):
+        """
+        The ``stats_valid`` recorded in an exported ``meta_tables`` file, or
+        None when there is no file or it predates the column.
+        """
+        if metafile is None:
+            return None
+        cols = self._meta_file_columns("meta_tables", metafile, sep)
+        if cols is None or "stats_valid" not in cols:
+            return None
+        with open(metafile, "r") as F:
+            line = next(csv.reader(F, delimiter=str(sep)))
+        return {"t": True, "f": False}.get(line[cols.index("stats_valid")])
 
     def _swap_in_tmp(self, tables, stats_valid=False):
         """
@@ -2275,7 +2298,8 @@ class PostgresTable(PostgresBase):
         - ``resort`` -- whether to sort the ids after copying in the data.
             Only relevant for tables that are id_ordered.  Defaults to sorting
             when the searchfile does not contain ids.
-        - ``restat`` -- whether to refresh statistics afterward.  Default behavior
+        - ``restat`` -- whether to refresh statistics afterward, including
+            any loaded from ``countsfile`` and ``statsfile``.  Default behavior
             is to refresh stats if either countsfile or statsfile is missing.
         - ``final_swap`` -- whether to perform the final swap exchanging the
             temporary table with the live one.  Deferring it defers the
@@ -2421,8 +2445,9 @@ class PostgresTable(PostgresBase):
                             # Add to tables list so it gets backed up in the swap
                             tables.append(table)
 
-                    # Only refresh stats if restat is True
-                    if restat and (countsfile is None or statsfile is None):
+                    # Loaded cache files are rebuilt too when restat was
+                    # asked for: they may be an export of stale caches.
+                    if restat:
                         self.stats.refresh_stats(suffix=suffix)
 
                 if self.stats.counts in tables:
@@ -2435,7 +2460,9 @@ class PostgresTable(PostgresBase):
                 # so that it cannot swap a different set than was prepared.
                 plan = ReloadPlan(
                     tables=list(tables),
-                    stats_valid=self._reload_stats_valid(tables, countsfile, statsfile, restat),
+                    stats_valid=self._reload_stats_valid(
+                        tables, countsfile, statsfile, restat, metafile, sep
+                    ),
                     ordered=bool(ordered),
                 )
                 if final_swap:
@@ -2478,13 +2505,14 @@ class PostgresTable(PostgresBase):
           since what the old live table's flag said is a fact about data that
           is no longer there.  The default is the conservative answer.
 
-        A ``metafile`` carries a ``stats_valid`` column of its own, and it is
-        deliberately overruled: it records what was true of the table the file
-        was exported from, at export time, and cannot know whether the counts
-        and stats relations swapped in here were rebuilt.  It is applied first
-        so that the rest of the row (the sort order, ``id_ordered``, and the
-        rest) takes effect, and ``stats_valid`` is then set to what this swap
-        actually did.
+        A ``metafile`` carries a ``stats_valid`` column of its own, and here it
+        is overruled: it records what was true of the table the file was
+        exported from, at export time, and cannot know whether the counts and
+        stats relations swapped in here were rebuilt.  (:meth:`reload` does
+        consult it when deciding ``stats_valid``: a false there keeps loaded
+        cache files from being marked valid.)  It is applied first so that the
+        rest of the row (the sort order, ``id_ordered``, and the rest) takes
+        effect, and ``stats_valid`` is then set to what this swap actually did.
         """
         with DelayCommit(self, silence=True):
             if tables is None:

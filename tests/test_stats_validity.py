@@ -1055,3 +1055,37 @@ def test_a_deferred_swap_is_told_what_the_reload_prepared(cached_table, tmp_path
         assert plan.stats_valid is True
     finally:
         cached_table.drop_tmp()
+
+
+def test_reload_all_keeps_an_exported_false_flag(cached_table, tmp_path):
+    """
+    An export of an invalid table carries its stale cache rows and a metafile
+    saying they are stale.  Loading those rows is not rebuilding them, so the
+    reload must not be what makes them valid.
+    """
+    query = {"flag": True}
+    assert cached_table.stats.count(query, record=True) == NFLAGGED
+    cached_table.update({"label": "l0"}, {"flag": False}, restat=False)
+    folder = reload_folder(cached_table, tmp_path)
+
+    cached_table._db.reload_all(str(folder))
+
+    live = assert_coherent_after_reload_all(cached_table, expect_valid=False)
+    assert live.stats.quick_count(query) is None
+    assert live.stats.count(query) == NFLAGGED - 1
+
+
+def test_an_explicit_restat_rebuilds_loaded_cache_files(cached_table, tmp_path):
+    """
+    With both cache files present a reload used to skip the refresh even when
+    asked for one, so the stale rows it loaded were what got marked valid.
+    """
+    query = {"flag": True}
+    assert cached_table.stats.count(query, record=True) == NFLAGGED
+    cached_table.update({"label": "l0"}, {"flag": False}, restat=False)
+    folder = reload_folder(cached_table, tmp_path)
+
+    cached_table._db.reload_all(str(folder), restat=True)
+
+    live = assert_coherent_after_reload_all(cached_table, expect_valid=True)
+    assert live.stats.quick_count(query) == NFLAGGED - 1

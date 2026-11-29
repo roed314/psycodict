@@ -165,7 +165,7 @@ the data change or rename**, so the flag and the relations cannot come apart:
 | --- | --- |
 | `insert_many`, `upsert`, `update`, `delete`, `copy_from`, in-place `update_from_file` | false, then true if `saving` and `restat` refreshed the caches |
 | non-inplace `update_from_file`, `rewrite` | true iff `saving` and `restat` (which is exactly when the rebuilt `_tmp` counts and stats are swapped in with the data) |
-| `reload`, `reload_all` | true iff `saving` and either `restat`, or both a `countsfile` and a `statsfile` were supplied |
+| `reload`, `reload_all` | true iff `saving` and either `restat` (which rebuilds loaded cache files too), or both a `countsfile` and a `statsfile` were supplied and the `metafile`, if any, does not record `stats_valid` false |
 | staged commit, `staged_force_swap` | false — the staged counts and stats tables are empty, not refreshed |
 | `reload_revert` | false |
 | `refresh_stats()` on the live table | true |
@@ -189,11 +189,12 @@ in the list actually being swapped and were either loaded for this search file
 or rebuilt from its `_tmp` data.
 
 Two consequences worth spelling out.  A `metafile` carries a `stats_valid`
-column, and the swap's own answer overrules it: the file records what was true
-of the table it was exported from, at export time, and cannot know whether the
-relations being swapped in were rebuilt.  And `reload_revert` clears the flag
-because a backup carries no validity bit of its own — `meta_tables` has one row
-and it stayed with the live name — so a backup taken while the table was
+column, and it can only veto: the file records what was true of the table it
+was exported from, at export time, so a false there keeps cache files exported
+alongside it from being marked valid on load, but a true cannot vouch for
+relations this reload did not load or rebuild.  And `reload_revert` clears the
+flag because a backup carries no validity bit of its own — `meta_tables` has
+one row and it stayed with the live name — so a backup taken while the table was
 invalid could otherwise come back under a flag that had since been set true; it
 also recounts the total for the same reason.
 
