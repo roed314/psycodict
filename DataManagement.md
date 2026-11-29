@@ -156,6 +156,16 @@ write went first and its rows are in the caches the refresh commits, or the
 refresh went first and the write's invalidation lands after it, leaving the
 table invalid.
 
+A count or statistic computed on a cache miss is recorded in a later
+transaction than the one that computed it, so recording checks that no write
+has committed in between: the value is stored only if the `meta_tables` row's
+`xmin` is the one read before computing (every write updates that row, and a
+committed `UPDATE` always changes `xmin`, even when an invalidation and a
+refresh leave the flag where it was).  The check and the recording hold the
+shared side of a per-table advisory lock that every flag transition takes
+exclusively, so no write commits between them; a reader that finds the lock
+taken skips recording rather than waiting.
+
 ### Which operations set it, and to what
 
 Every write and swap makes its validity transition **in the same transaction as

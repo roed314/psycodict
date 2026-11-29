@@ -1200,7 +1200,9 @@ class PostgresTable(PostgresBase):
         the ``UPDATE`` takes a row lock on this table's ``meta_tables`` row
         that is held to the end of the transaction, so a writer and a refresh
         that overlap are ordered by it rather than racing (see
-        :meth:`PostgresStatsTable.refresh_stats`).
+        :meth:`PostgresStatsTable.refresh_stats`).  It also takes
+        :meth:`_lock_stats_recorders`, so that a reader cannot record a value
+        it computed earlier while this transaction is open.
 
         INPUT:
 
@@ -1208,8 +1210,28 @@ class PostgresTable(PostgresBase):
           live data.
         """
         updater = SQL("UPDATE meta_tables SET stats_valid = %s WHERE name = %s")
-        self._execute(updater, [valid, self.search_table], silent=True)
+        with DelayCommit(self, silence=True):
+            self._lock_stats_recorders()
+            self._execute(updater, [valid, self.search_table], silent=True)
         self._stats_valid = valid
+
+    def _lock_stats_recorders(self):
+        """
+        Take the exclusive side of the advisory lock that a reader's cache
+        recording holds shared (see :meth:`PostgresStatsTable._may_record`),
+        until this transaction ends.
+
+        An advisory lock rather than a row lock on ``meta_tables`` because
+        ``SELECT ... FOR SHARE`` needs ``UPDATE`` privilege, and the webserver
+        role that records counts has only ``SELECT`` there.  Take it before
+        touching a counts or stats relation in the same transaction: a reader
+        holding the shared side may be waiting on that relation.
+        """
+        self._execute(
+            SQL("SELECT pg_advisory_xact_lock(hashtext('psycodict.stats'), hashtext(%s))"),
+            [self.search_table],
+            silent=True,
+        )
 
     def _break_stats(self):
         """
@@ -2112,9 +2134,10 @@ class PostgresTable(PostgresBase):
         self._analyze(tables, "_tmp")
         backup_number = self._next_backup_number()
         with DelayCommit(self, silence=True):
+            # Before the renames, for the lock order in _lock_stats_recorders.
+            self._set_stats_valid(stats_valid)
             self._swap(tables, "", "_old" + str(backup_number))
             self._swap(tables, "_tmp", "")
-            self._set_stats_valid(stats_valid)
             # Which relation is which is known here, so the policy is looked up
             # by it rather than guessed from the name: a search table may end
             # in _stats (the LMFDB has one), and granting it a counts table's
@@ -2600,16 +2623,17 @@ class PostgresTable(PostgresBase):
                 tablename = "{0}{1}".format(self.search_table, suffix)
                 if self._table_exists(tablename + old):
                     tables.append(tablename)
-            self._swap(tables, "", "_tmp")
-            self._swap(tables, old, "")
-            self._swap(tables, "_tmp", old)
             # A backup carries no validity bit of its own -- meta_tables has
             # one row, for the live name, and it followed the live table
             # rather than the relations just restored.  It may therefore say
             # true of caches that were invalid when they were backed up, so
             # the flag is cleared and a refresh is what earns it back.  Marked
-            # here, with the renames, so the two commit together.
+            # here, with the renames, so the two commit together, and before
+            # them for the lock order in _lock_stats_recorders.
             self._set_stats_valid(False)
+            self._swap(tables, "", "_tmp")
+            self._swap(tables, old, "")
+            self._swap(tables, "_tmp", old)
             # The total is maintained rather than cached, so the gate above
             # does not cover it and it has to be made true: what meta_tables
             # holds counts the table that is now the backup.  reload_final_swap

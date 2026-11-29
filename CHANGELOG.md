@@ -406,7 +406,12 @@ hardening standalone use; the highlights:
   copy already said so is a transition skipped on stale information; the row
   lock that `UPDATE` takes is also what serializes a refresh against concurrent
   writers, a refresh now claiming the row before it rebuilds anything rather
-  than only restoring it at the end.
+  than only restoring it at the end. A reader recording a count, distinct
+  count or statistic it computed on a miss records it only if the
+  `meta_tables` row's `xmin` is unchanged since before it computed, checked
+  under a shared per-table advisory lock that flag transitions take
+  exclusively, so a slow count cannot overwrite a refresh that committed while
+  it ran.
 - **Every replacement and bulk path makes its validity transition, in the
   transaction that does the work.** `update_from_file` (in place or not),
   `rewrite`, `reload`, `reload_all`, `reload_revert` and the staged swaps could

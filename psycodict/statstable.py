@@ -374,6 +374,48 @@ class PostgresStatsTable(PostgresBase):
             [self.search_table],
         )
 
+    def _cache_generation(self, query=True, suffix=""):
+        """
+        A token naming the current version of this table's ``meta_tables``
+        row, read before computing a value to record; pass it to the recorder,
+        which records only if :meth:`_may_record` still sees it.
+
+        Every write that can change the data updates that row in the same
+        transaction, and every committed ``UPDATE`` gives the row a new
+        ``xmin``, so an unchanged ``xmin`` means no such write has committed
+        in between -- including an invalidation followed by a refresh, which
+        leaves the flag where it was.  ``None`` (record unconditionally) for a
+        suffixed relation, which writers do not mark, and for the empty query,
+        whose row is maintained by the writers themselves.
+        """
+        if suffix or not query:
+            return None
+        cur = self._execute(
+            SQL("SELECT xmin::text FROM meta_tables WHERE name = %s"),
+            [self.search_table],
+        )
+        row = cur.fetchone()
+        return "" if row is None else row[0]
+
+    def _may_record(self, generation):
+        """
+        Whether a value computed under ``generation`` may be recorded now.
+
+        Must run in the transaction that records it: it holds the shared side
+        of :meth:`PostgresTable._lock_stats_recorders` until that transaction
+        ends, so no write can commit between this check and the recording.
+        Does not wait: if a writer holds the lock, its commit will move the
+        row anyway, and the value is not recorded.
+        """
+        cur = self._execute(
+            SQL("SELECT pg_try_advisory_xact_lock_shared(hashtext('psycodict.stats'), hashtext(%s))"),
+            [self.search_table],
+        )
+        if not cur.fetchone()[0]:
+            return False
+        # A new statement, so a new snapshot: one taken after the lock.
+        return self._cache_generation() == generation
+
     def _live_total(self):
         """
         The live table's row count, as recorded in ``meta_tables``.
@@ -598,17 +640,20 @@ class PostgresStatsTable(PostgresBase):
         """
         if split_list:
             raise NotImplementedError
+        record = record and self.saving
+        if record:
+            generation = self._cache_generation(query, suffix)
         selecter = SQL("SELECT COUNT(*) FROM {0}").format(Identifier(self.search_table + suffix))
         qstr, values = self.table._parse_dict(query)
         if qstr is not None:
             selecter = SQL("{0} WHERE {1}").format(selecter, qstr)
         cur = self._execute(selecter, values)
         nres = cur.fetchone()[0]
-        if record and self.saving:
-            self._record_count(query, nres, split_list, suffix, extra)
+        if record:
+            self._record_count(query, nres, split_list, suffix, extra, generation=generation)
         return nres
 
-    def _record_count(self, query, count, split_list=False, suffix="", extra=True):
+    def _record_count(self, query, count, split_list=False, suffix="", extra=True, generation=None):
         """
         Add the count to the counts table.
 
@@ -620,7 +665,15 @@ class PostgresStatsTable(PostgresBase):
         - ``suffix`` -- if provided, the table with that suffix added will be
           used to store the count
         - ``extra`` -- see the discussion at the top of this class.
+        - ``generation`` -- from :meth:`_cache_generation`, read before the
+          count was computed; nothing is recorded if a write has committed
+          since.  ``None`` records unconditionally.
         """
+        if generation is not None:
+            with DelayCommit(self, silence=True):
+                if self._may_record(generation):
+                    self._record_count(query, count, split_list, suffix, extra)
+            return
         # We only want to record 0 counts for value [NULL], since other cases can break stats
         nullrec = (list(query.values()) == [None])
         cols, vals = self._split_dict(query)
@@ -772,13 +825,16 @@ class PostgresStatsTable(PostgresBase):
             SQL(", ").join(map(Identifier, cols)),
             Identifier(self.search_table + suffix),
             SQL("") if qstr is None else SQL(" WHERE {0}").format(qstr))
+        record = record and self.saving
+        if record:
+            generation = self._cache_generation(suffix=suffix)
         cur = self._execute(selecter, values)
         nres = cur.fetchone()[0]
-        if record and self.saving:
-            self._record_count_distinct(cols, query, nres, suffix)
+        if record:
+            self._record_count_distinct(cols, query, nres, suffix, generation=generation)
         return nres
 
-    def _record_count_distinct(self, cols, query, count, suffix=""):
+    def _record_count_distinct(self, cols, query, count, suffix="", generation=None):
         """
         Add the count to the stats table.
 
@@ -789,7 +845,13 @@ class PostgresStatsTable(PostgresBase):
         - ``count`` -- the number of distinct values taken on by the column
         - ``suffix`` -- if provided, the table with that suffix added will be
             used to perform the count
+        - ``generation`` -- as in :meth:`_record_count`
         """
+        if generation is not None:
+            with DelayCommit(self, silence=True):
+                if self._may_record(generation):
+                    self._record_count_distinct(cols, query, count, suffix)
+            return
         ccols, cvals = self._split_dict(query)
         data = [count, Json(cols), "distinct", ccols, cvals]
         # The physical lookup, for the reason given in ``_record_count``.
@@ -1017,7 +1079,7 @@ class PostgresStatsTable(PostgresBase):
             m = None if row is None else row[0]
         return m
 
-    def _record_statistic(self, col, ccols, cvals, m, kind="max"):
+    def _record_statistic(self, col, ccols, cvals, m, kind="max", generation=None):
         """
         Store a computed statistic (referenced by ``kind``) in the stats table.
 
@@ -1028,7 +1090,13 @@ class PostgresStatsTable(PostgresBase):
         - ``cvals`` -- the constraint values
         - ``m`` -- the maximum value to be stored
         - ``kind`` -- the kind of statistic. Usually ``min`` or ``max`` or ``sum``
+        - ``generation`` -- as in :meth:`_record_count`
         """
+        if generation is not None:
+            with DelayCommit(self, silence=True):
+                if self._may_record(generation):
+                    self._record_statistic(col, ccols, cvals, m, kind)
+            return
         try:
             # Replace the row under this key if there is one.  ``max`` and
             # friends only get here when the gated lookup missed, which
@@ -1082,13 +1150,14 @@ class PostgresStatsTable(PostgresBase):
         ccols, cvals = self._split_dict(constraint)
         m = self._quick_statistic(col, ccols, cvals, kind="max")
         if m is None:
+            generation = self._cache_generation() if record and self.saving else None
             m = self._slow_statistic(col, constraint, kind="max")
             if m is None:
                 # The docstring's promised error, deliberately, rather than
                 # the TypeError that used to escape from fetchone().
                 raise ValueError("no non-null values of %s in %s" % (col, self.search_table))
             if record and self.saving:
-                self._record_statistic(col, ccols, cvals, m, kind="max")
+                self._record_statistic(col, ccols, cvals, m, kind="max", generation=generation)
         return m
 
     def min(self, col, constraint={}, record=True):
@@ -1115,13 +1184,14 @@ class PostgresStatsTable(PostgresBase):
         ccols, cvals = self._split_dict(constraint)
         m = self._quick_statistic(col, ccols, cvals, kind="min")
         if m is None:
+            generation = self._cache_generation() if record and self.saving else None
             m = self._slow_statistic(col, constraint, kind="min")
             if m is None:
                 # The docstring's promised error, deliberately, rather than
                 # the TypeError that used to escape from fetchone().
                 raise ValueError("no non-null values of %s in %s" % (col, self.search_table))
             if record and self.saving:
-                self._record_statistic(col, ccols, cvals, m, kind="min")
+                self._record_statistic(col, ccols, cvals, m, kind="min", generation=generation)
         return m
 
     def sum(self, col, constraint={}, record=True):
@@ -1142,9 +1212,10 @@ class PostgresStatsTable(PostgresBase):
         ccols, cvals = self._split_dict(constraint)
         m = self._quick_statistic(col, ccols, cvals, kind="sum")
         if m is None:
+            generation = self._cache_generation() if record and self.saving else None
             m = self._slow_statistic(col, constraint, kind="sum")
             if record and self.saving:
-                self._record_statistic(col, ccols, cvals, m, kind="sum")
+                self._record_statistic(col, ccols, cvals, m, kind="sum", generation=generation)
         return m
 
     def _bucket_iterator(self, buckets, constraint):

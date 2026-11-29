@@ -1089,3 +1089,99 @@ def test_an_explicit_restat_rebuilds_loaded_cache_files(cached_table, tmp_path):
 
     live = assert_coherent_after_reload_all(cached_table, expect_valid=True)
     assert live.stats.quick_count(query) == NFLAGGED - 1
+
+
+# ---------------------------------------------------------------------------
+# a reader's slow count does not overwrite a refresh that finished after it
+#
+# The reader computes, then records in a later transaction.  A writer that
+# invalidates and refreshes in between must not have its result replaced by
+# the reader's older one -- including when the flag went false and back to
+# true in the meantime, which the flag alone cannot show.
+# ---------------------------------------------------------------------------
+
+def _race_case(kind):
+    """
+    How to compute (and record), serve and recompute one cached statistic of
+    the flagged rows.  The ``stale`` row is unflagged without restat before
+    the reader computes, the ``refresh`` row with restat while the reader is
+    paused before recording.
+    """
+    from psycodict.encoding import Json
+
+    query = {"flag": True}
+    ccols, cvals = Json(["flag"]), Json([True])
+    if kind == "count":
+        return dict(
+            compute=lambda t: t.stats.count(query, record=True),
+            serve=lambda t: t.stats.quick_count(query),
+            truth=lambda t: t.stats._slow_count(query, record=False),
+            recorder="_record_count",
+            stale="l0", refresh="l3",
+        )
+    if kind == "count_distinct":
+        return dict(
+            compute=lambda t: t.stats.count_distinct("n", query, record=True),
+            serve=lambda t: t.stats.quick_count_distinct(["n"], query),
+            truth=lambda t: t.stats._slow_count_distinct(["n"], query, record=False),
+            recorder="_record_count_distinct",
+            stale="l0", refresh="l3",
+        )
+    return dict(
+        compute=lambda t: t.stats.max("n", query),
+        serve=lambda t: t.stats._quick_statistic("n", ccols, cvals, "max"),
+        truth=lambda t: t.stats._slow_statistic("n", query, "max"),
+        recorder="_record_statistic",
+        stale="l198", refresh="l195",
+    )
+
+
+@pytest.mark.parametrize("kind", ["count", "count_distinct", "max"])
+def test_a_slow_count_does_not_overwrite_a_later_refresh(
+    cached_table, other_handle, monkeypatch, kind
+):
+    case = _race_case(kind)
+    case["compute"](cached_table)
+    cached_table.update({"label": case["stale"]}, {"flag": False}, restat=False)
+
+    reader = twin(cached_table, other_handle)
+    reader.stats.saving = True
+    original = getattr(reader.stats, case["recorder"])
+    paused = []
+
+    def write_then_record(*args, **kwds):
+        # The reader has its answer and has not recorded it yet.
+        if not paused:
+            paused.append(True)
+            cached_table.update({"label": case["refresh"]}, {"flag": False}, restat=True)
+            assert stats_valid_in_meta(cached_table) is True
+        return original(*args, **kwds)
+
+    monkeypatch.setattr(reader.stats, case["recorder"], write_then_record)
+    stale_answer = case["compute"](reader)
+    assert paused
+
+    truth = case["truth"](cached_table)
+    assert truth != stale_answer
+    assert stats_valid_in_meta(cached_table) is True
+    assert case["serve"](cached_table) in (None, truth)
+
+
+def test_a_reader_does_not_wait_for_an_open_write_to_record(cached_table, other_handle):
+    """
+    While a writer's transaction is open, a reader computes its count and
+    skips recording it rather than queueing behind the writer.
+    """
+    query = {"n": 5}
+    reader = twin(cached_table, other_handle)
+    reader.stats.saving = True
+    # A regression to a blocking lock fails here instead of hanging.
+    reader._execute(SQL("SET lock_timeout = '5s'"))
+
+    with DelayCommit(cached_table):
+        cached_table._break_stats()
+        assert reader.stats.count(query, record=True) == 1
+    assert cached_table.stats._cached_count(query) is None
+
+    assert reader.stats.count(query, record=True) == 1
+    assert cached_table.stats._cached_count(query) == 1
