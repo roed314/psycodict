@@ -607,11 +607,12 @@ def test_cache_files_are_not_trusted_when_they_are_not_loaded(db, counted, tmp_p
     counted.copy_to(
         str(searchfile), countsfile=str(countsfile), statsfile=str(statsfile)
     )
-    # Keep the three header lines and five rows, so the cached 67 is no
-    # longer the answer to anything.
+    # Keep the header (through its blank line) and five rows, so the cached
+    # 67 is no longer the answer to anything.
     lines = open(searchfile).read().split("\n")
+    header = lines.index("") + 1
     with open(searchfile, "w") as F:
-        F.write("\n".join(lines[:3] + lines[3:8]) + "\n")
+        F.write("\n".join(lines[:header + 5]) + "\n")
 
     counted.stats.saving = False
     counted.reload(

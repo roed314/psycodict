@@ -13,6 +13,7 @@ import pytest
 from psycopg.sql import SQL, Identifier
 
 from conftest import sample_row
+from psycodict.base import export_format_line
 
 
 def ids_in_disk_order(table):
@@ -607,6 +608,8 @@ def test_renumbering_reload_does_not_serve_id_dependent_caches(db, saving_pair, 
     query = {"id": saving_pair.lucky({"n": 20}, "id"), "n": 20}
     assert saving_pair.stats.count(query, record=True) == 1
     files = _export(saving_pair, tmp_path)
+    with open(files["search"]) as F:
+        assert F.readline() == export_format_line() + "\n"
     saving_pair.reload(files["search"], countsfile=files["counts"],
                        statsfile=files["stats"], resort=True, restat=restat)
     table = db[saving_pair.search_table]
