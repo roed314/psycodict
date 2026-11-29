@@ -489,3 +489,72 @@ def test_reload_never_installs_a_state_the_audit_calls_an_error(db, two_col_tabl
     # Had the metafile gone in, the table would be id_ordered with no sort,
     # which the audit reports as an error rather than as an ordering.
     assert audit.audit_table(db, name)[0] == "OK"
+
+
+# ---------------------------------------------------------------------------
+# the ordering metadata stays honest across revert, rollback and odd names
+# ---------------------------------------------------------------------------
+
+def _stored_order_flags(table):
+    return table._execute(
+        SQL("SELECT id_ordered, out_of_order FROM meta_tables WHERE name = %s"),
+        [table.search_table],
+    ).fetchone()
+
+
+def test_reverting_a_resort_withdraws_its_ordering_claim(two_col_table):
+    """
+    reload_revert swaps the unordered backup back in; the flag resort() set
+    described the rebuilt rows, so the default search must stop trusting id.
+    """
+    table = two_col_table
+    assert table.resort() is True
+    table.reload_revert()
+    assert [rec["n"] for rec in table.search({}, ["n"])] == [0, 1, 2, 3, 4]
+    assert _stored_order_flags(table) == (True, True)
+    assert table.resort() is True
+
+
+def test_a_rolled_back_update_does_not_suppress_later_order_breaks(db, table_factory, tmp_path):
+    """
+    The failed update set the cached out_of_order before its transaction
+    rolled back; the next update touching the sort must still record it.
+    """
+    table = table_factory(columns=[("n", "integer"), ("label", "text")], sort=["n"])
+    table.insert_many([{"n": n, "label": "l%d" % n} for n in [1, 2, 3]])
+    table.resort()
+    table.create_constraint(["n"], "unique")
+    bad = _reload_file(tmp_path / "bad.txt", ["label", "n"], ["text", "integer"], [["l1", "2"]])
+    with pytest.raises(Exception):
+        table.update_from_file(bad, "label", inplace=True, reindex=True)
+    assert _stored_order_flags(table) == (True, False)
+
+    good = _reload_file(tmp_path / "good.txt", ["label", "n"], ["text", "integer"], [["l1", "4"]])
+    table.update_from_file(good, "label", inplace=True, reindex=True)
+    assert _stored_order_flags(table) == (True, True)
+    db.refresh_tables()
+    assert [rec["n"] for rec in db[table.search_table].search({}, ["n"])] == [2, 3, 4]
+
+
+def test_resort_accepts_a_sort_ending_in_id(table_factory):
+    table = table_factory(columns=[("n", "integer"), ("label", "text")], sort=["n"])
+    table.insert_many([{"n": n % 2, "label": "l%d" % n} for n in [3, 0, 2, 1]])
+    table.set_sort(["n", "id"])  # resorts
+    assert _stored_order_flags(table) == (True, False)
+    by_id = [rec["n"] for rec in table.search({}, ["n"], sort=[["id", 1]])]
+    assert by_id == [0, 0, 1, 1]
+
+
+def test_a_metafile_round_trips_a_sort_on_a_quoted_column_name(db, table_factory, tmp_path):
+    """
+    COPY escapes the backslash JSON puts before the quote, so the sort field
+    has to be COPY-decoded before it is read as JSON.
+    """
+    col = 'a"b'
+    table = table_factory(columns=[("n", "integer"), (col, "text")], label_col=None, sort=[col])
+    table.insert_many([{"n": n, col: "v%d" % n} for n in [2, 0, 1]])
+    data, meta = str(tmp_path / "d.txt"), str(tmp_path / "m.txt")
+    table.copy_to(data)
+    table.copy_to_meta(meta)
+    table.reload(data, metafile=meta, resort=False)
+    assert db[table.search_table]._sort_orig == [col]

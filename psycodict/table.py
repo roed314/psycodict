@@ -11,7 +11,6 @@ table's schema -- columns, indexes, constraints and the corresponding
 lives in the subclass :class:`~psycodict.searchtable.PostgresSearchTable`,
 which is what ``db.<tablename>`` actually returns.
 """
-import csv
 import json
 import os
 import tempfile
@@ -22,7 +21,7 @@ from functools import partial
 
 from psycopg.sql import SQL, Identifier, Placeholder, Literal
 
-from .encoding import Json, check_copy_sep, copy_dumps
+from .encoding import Json, check_copy_sep, copy_dumps, copy_text_fields
 from .base import PostgresBase, _meta_table_name
 from .utils import DelayCommit, IdentifierWrapper, LockError
 from .base import (
@@ -1225,12 +1224,14 @@ class PostgresTable(PostgresBase):
     def _break_order(self):
         """
         This function should be called when the id ordering is invalidated by an insertion or update.
+
+        Writes even when the cached flag is already set: a failed write that
+        called this before its transaction rolled back leaves the cache
+        claiming a flag the database does not have.
         """
-        if not self._out_of_order:
-            # Only need to interact with database in this case.
-            updater = SQL("UPDATE meta_tables SET out_of_order = true WHERE name = %s")
-            self._execute(updater, [self.search_table], silent=True)
-            self._out_of_order = True
+        updater = SQL("UPDATE meta_tables SET out_of_order = true WHERE name = %s")
+        self._execute(updater, [self.search_table], silent=True)
+        self._out_of_order = True
 
     def _forbid_row_level_resort(self, resort, method):
         """
@@ -1759,7 +1760,7 @@ class PostgresTable(PostgresBase):
                         dvalues.append(row_id)
                         val["operation"] = "UPDATE"
                         val["record"] = self._execute(updater, dvalues)
-                    if not self._out_of_order and any(key in self._sort_keys for key in data):
+                    if any(key in self._sort_keys for key in data):
                         self._break_order()
 
                 else:  # insertion
@@ -1917,8 +1918,11 @@ class PostgresTable(PostgresBase):
                 "Cannot resort %s: it has no columns besides id, so there is "
                 "nothing to sort it by" % (target,)
             )
+        # cols omits id (it is renumbered, not copied), but id may be sorted on
         missing = sorted(
-            {col if isinstance(col, str) else col[0] for col in sort}.difference(cols)
+            {col if isinstance(col, str) else col[0] for col in sort}.difference(
+                list(cols) + ["id"]
+            )
         )
         if missing:
             # Checked here, before anything is dropped, so that a data file
@@ -2226,10 +2230,12 @@ class PostgresTable(PostgresBase):
         table_name = _meta_table_name(meta_name)
         table_name_idx = meta_cols.index(table_name)
         with open(metafile, "r") as F:
-            lines = list(csv.reader(F, delimiter=str(sep)))
+            lines = F.read().split("\n")
+        if lines[-1] == "":
+            lines.pop()
         if len(lines) != 1:
             raise RuntimeError("%s has more than one line" % (metafile,))
-        line = lines[0]
+        line = copy_text_fields(lines[0], sep)
         if line[table_name_idx] != self.search_table:
             raise RuntimeError(
                 f"column {table_name_idx} (= {line[table_name_idx]}) "
@@ -2247,7 +2253,7 @@ class PostgresTable(PostgresBase):
             flags[col] = line[idx] == 't'
         sort_idx = meta_cols.index("sort")
         raw = line[sort_idx]
-        if raw == r"\N":  # COPY's null marker: a table with no sort at all
+        if raw is None:  # a table with no sort at all
             sort = None
         else:
             try:
@@ -2719,6 +2725,10 @@ class PostgresTable(PostgresBase):
         The grant policy is reapplied to both relations afterwards: PostgreSQL
         privileges follow a relation through a rename, so without that the
         restored table would come back with its backup's privileges.
+
+        An ``id_ordered`` table is marked ``out_of_order`` afterwards, since
+        the order state of the restored rows was not kept with the backup;
+        ``resort()`` re-establishes it.
         """
         if self._table_exists(self.search_table + "_tmp"):
             print(
@@ -2746,6 +2756,8 @@ class PostgresTable(PostgresBase):
             # so both are told again what they are -- inside this DelayCommit,
             # with the renames.
             self._apply_post_swap_grant_policies(tables, old)
+            if self._id_ordered:
+                self._break_order()
             self._log_db_change("reload_revert")
         print(
             "Swapped backup %s with %s"

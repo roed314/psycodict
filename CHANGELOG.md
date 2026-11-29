@@ -423,6 +423,8 @@ hardening standalone use; the highlights:
   key, indexes, constraints, grants and counts/stats companions rebuilt,
   `ANALYZE` run, previous table kept as an `_oldN` backup. **The ids change.**
   A table already ordered reports nothing to do unless `force=True`.
+  `reload_revert()` now marks an `id_ordered` table `out_of_order`, since the
+  restored rows' order state is not kept with the backup.
 - **Row-level writes no longer resort.** `resort=True` on `insert_many`,
   `update`, `copy_from` or an in-place `update_from_file` now raises and points
   at `resort()`, so a small write cannot silently trigger a full-table rebuild;
