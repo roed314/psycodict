@@ -11,7 +11,6 @@ the column lists, types and creation statements shared by everything that
 reads or writes them -- and the metadata format version (``META_FORMAT``)
 stamped into ``meta_format``.
 """
-import csv
 import logging
 import re
 import sys
@@ -29,7 +28,7 @@ from psycopg import (
 )
 from psycopg.sql import SQL, Identifier, Placeholder, Literal, Composable
 
-from .encoding import Json
+from .encoding import Json, copy_text_fields
 from .utils import reraise, DelayCommit, QueryLogFilter
 from .validation import (
     InvalidDefinitionError,
@@ -78,9 +77,11 @@ def jsonb_idx(cols, cols_type):
 
 
 # The version of the metadata format described by the constants below: the
-# layout of the meta_* tables, versioned by a single integer aligned with
-# psycodict's major version (format N is introduced by psycodict N.0).  The
-# format of a database is stamped into the single-row meta_format table as
+# layout of the meta_* tables, versioned by a single integer.  That integer is
+# a protocol revision of its own, not psycodict's major version -- a compatible
+# additive revision may ship in a minor release, while one that raises
+# min_compat past a supported client needs a major one.  The format of a
+# database is stamped into the single-row meta_format table as
 # (version, min_compat), and every connection checks it: an older but
 # compatible format connects with a warning and reduced functionality, while
 # a layout this psycodict cannot safely use is refused.  The policy, and the
@@ -109,12 +110,44 @@ META_FORMAT = 1
 EXPORT_FORMAT = 1
 EXPORT_FORMAT_MARKER = "# psycodict-export-format:"
 
+# The whole of the marker grammar: the prefix, then a nonnegative decimal
+# version and nothing else.  Only a line matching this is a version; a line
+# that merely begins with the prefix may well be a format-0 row of column
+# names, since a column may be called anything that is not empty and holds no
+# control characters (see validate_column_name).
+_EXPORT_FORMAT_MARKER_RE = re.compile(
+    r"%s[ \t]*([0-9]+)" % re.escape(EXPORT_FORMAT_MARKER)
+)
+
 
 def export_format_line():
     """
     The marker line a new search-data export begins with, without a newline.
     """
     return "%s %s" % (EXPORT_FORMAT_MARKER, EXPORT_FORMAT)
+
+
+def export_format_version(line):
+    """
+    The export-format version a marker line declares.
+
+    INPUT:
+
+    - ``line`` -- a line known to be a format marker rather than a row of
+      column names.
+
+    OUTPUT:
+
+    The nonnegative integer version, or a ``ValueError`` if ``line`` is not
+    exactly ``# psycodict-export-format: N``.  A signed or non-decimal version
+    is malformed: psycodict has never written one, so a file carrying one was
+    not written by any psycodict.
+    """
+    marker = line.strip()
+    match = _EXPORT_FORMAT_MARKER_RE.fullmatch(marker)
+    if match is None:
+        raise ValueError("Malformed export-format marker: %r" % (marker,))
+    return int(match.group(1))
 
 
 _meta_tables_cols = (
@@ -228,6 +261,19 @@ def _meta_cols_types_jsonb_idx(meta_name, fmt=None):
         meta_cols = tuple(col for col in meta_cols if added.get(col, 0) <= fmt)
         meta_jsonb_idx = jsonb_idx(meta_cols, meta_types)
     return meta_cols, meta_types, meta_jsonb_idx
+
+
+def _read_copy_rows(filename, sep="|"):
+    """
+    The rows of a COPY (text format) file such as a metadata export, each a
+    list of COPY-decoded fields (``None`` for ``\\N``).  COPY escapes every
+    newline inside a field, so each line is one row.
+    """
+    with open(filename) as F:
+        lines = F.read().split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    return [copy_text_fields(line, sep) for line in lines]
 
 
 def _meta_table_name(meta_name):
@@ -469,12 +515,26 @@ class PostgresBase():
         ]
 
     def _get_locks(self):
-        return self._execute(SQL(
-            "SELECT t.relname, l.mode, l.pid, age(clock_timestamp(), a.backend_start) "
-            "FROM pg_locks l "
-            "JOIN pg_stat_all_tables t ON l.relation = t.relid JOIN pg_stat_activity a ON l.pid = a.pid "
-            "WHERE l.granted AND t.schemaname <> 'pg_toast'::name AND t.schemaname <> 'pg_catalog'::name"
-        ))
+        """
+        The granted locks on relations in this database's schema.
+
+        Filtered to that schema in SQL, because the caller has only the
+        relation name to go on: a lock on ``other_schema.same_name`` would
+        otherwise be reported as a lock on this schema's ``same_name``, and
+        ``_check_locks`` would refuse a write that nothing is blocking.  Another
+        session's temporary table of the same name does the same thing.
+        Equality with the schema also subsumes the old exclusions of
+        ``pg_toast`` and ``pg_catalog``.
+        """
+        return self._execute(
+            SQL(
+                "SELECT t.relname, l.mode, l.pid, age(clock_timestamp(), a.backend_start) "
+                "FROM pg_locks l "
+                "JOIN pg_stat_all_tables t ON l.relation = t.relid JOIN pg_stat_activity a ON l.pid = a.pid "
+                "WHERE l.granted AND t.schemaname = %s"
+            ),
+            [self._db.schema],
+        )
 
     def _table_locked(self, tablename, types="all"):
         """
@@ -928,9 +988,10 @@ class PostgresBase():
         self, F, table_name, columns_set, sep="|", prohibit_missing=True
     ):
         """
-        Reads the header lines from a file (row of column names, row of column
-        types, blank line), checking if these names match the columns set and
-        the types match the expected types in the table.
+        Reads the header lines from a file (an optional format marker, the row
+        of column names, the row of column types and the blank line), checking
+        if these names match the columns set and the types match the expected
+        types in the table.
         Returns a list of column names present in the header.
 
         INPUT:
@@ -1050,7 +1111,7 @@ class PostgresBase():
         with DelayCommit(self, silence=True):
             with open(filename) as F:
                 if header:
-                    # This consumes the first three lines
+                    # This consumes the header, leaving F at the first data row
                     columns = self._check_header_lines(F, table, set(columns), sep=sep)
                     addid = "id" not in columns
                 else:
@@ -1366,38 +1427,68 @@ class PostgresBase():
         one is format 0, the historical layout, so every file psycodict has
         ever written still reads.  A version newer than this psycodict
         understands is refused here, before any of the data is loaded.
+
+        A format-0 names row may itself begin with the marker prefix, since a
+        column may be called anything printable, so the prefix alone does not
+        decide which layout this is.  The blank line does: a format-0 header is
+        ``names / types / blank`` and a marked one ``marker / names / types /
+        blank``, so if the third physical line is blank the first line was a
+        row of column names.
         """
         first = F.readline()
-        marker = first.strip()
-        if marker.startswith(EXPORT_FORMAT_MARKER):
-            version_text = marker[len(EXPORT_FORMAT_MARKER):].strip()
-            try:
-                version = int(version_text)
-            except ValueError:
-                raise ValueError(
-                    "Malformed export-format marker: %r" % (marker,)
-                )
-            if version > EXPORT_FORMAT:
-                raise ValueError(
-                    "This file is psycodict export format %s, but this psycodict "
-                    "understands only up to format %s; upgrade psycodict to read "
-                    "it" % (version, EXPORT_FORMAT)
-                )
-            names_line = F.readline()
+        if first.strip().startswith(EXPORT_FORMAT_MARKER):
+            second = F.readline()
+            third = F.readline()
+            if third.strip():
+                # Not a format-0 header, so the first line really is a marker.
+                version = export_format_version(first)
+                if version > EXPORT_FORMAT:
+                    raise ValueError(
+                        "This file is psycodict export format %s, but this psycodict "
+                        "understands only up to format %s; upgrade psycodict to read "
+                        "it" % (version, EXPORT_FORMAT)
+                    )
+                names_line, types_line = second, third
+                blank = F.readline()
+            else:
+                # Format 0, whose one column happens to be named like a marker.
+                names_line, types_line, blank = first, second, third
         else:
             # No marker: format 0, and this first line is the column names.
             names_line = first
+            types_line = F.readline()
+            blank = F.readline()
         names = [x.strip() for x in names_line.strip().split(sep)]
-        types = [x.strip() for x in F.readline().strip().split(sep)]
-        blank = F.readline()
+        types = [x.strip() for x in types_line.strip().split(sep)]
         if blank.strip():
-            raise ValueError("The third line must be blank")
+            raise ValueError("The header must end with a blank line")
         if len(names) != len(types):
             raise ValueError(
                 "The first line specifies %s columns, while the second specifies %s"
                 % (len(names), len(types))
             )
         return list(zip(names, types))
+
+    def _count_data_rows(self, filename, sep="|"):
+        """
+        The number of data rows in a search-data file.
+
+        INPUT:
+
+        - ``filename`` -- the search-data file to count.
+        - ``sep`` -- a string giving the column separator, since the header is
+          parsed to find where the data starts.
+
+        OUTPUT:
+
+        The number of lines after the header.  Counting physical lines instead
+        would count the header too, and a marked file's header is one line
+        longer than an unmarked one's, so the two formats would not agree on
+        what "1000 rows" means.
+        """
+        with open(filename) as F:
+            self._read_header_lines(F, sep=sep)
+            return sum(1 for _ in F)
 
     ##################################################################
     # Exporting, importing, reloading and reverting meta_*           #
@@ -1436,11 +1527,10 @@ class PostgresBase():
         no known format is rejected here, with instructions, rather than
         passed on to COPY to fail cryptically.
         """
-        with open(filename) as F:
-            first = next(csv.reader(F, delimiter=str(sep)), None)
-        if first is None:
+        rows = _read_copy_rows(filename, sep)
+        if not rows:
             return None
-        width = len(first)
+        width = len(rows[0])
         db_cols, _, _ = _meta_cols_types_jsonb_idx(meta_name, self._db._meta_format)
         # width -> the oldest format with that many columns
         widths = {}
@@ -1552,8 +1642,7 @@ class PostgresBase():
         meta_name_sql = Identifier(meta_name)
         meta_name_hist_sql = Identifier(meta_name + "_hist")
 
-        with open(filename, "r") as F:
-            lines = list(csv.reader(F, delimiter=str(sep)))
+        lines = _read_copy_rows(filename, sep)
         if not lines:
             return
         for line in lines:

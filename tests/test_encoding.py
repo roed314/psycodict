@@ -13,7 +13,9 @@ import json
 import pytest
 
 import psycodict.encoding
-from psycodict.encoding import SAGE_MODE, Array, Json, copy_dumps, numeric_converter
+from psycodict.encoding import (
+    SAGE_MODE, Array, Json, copy_dumps, copy_text_fields, numeric_converter,
+)
 
 
 # COPY FROM applies these escapes to every text field it reads; undoing them is
@@ -599,3 +601,11 @@ def test_array_getquoted(seq, expected):
     # array literal instead (sent with unknown oid, so the server casts by
     # context, via ArrayDumper).
     assert Array(seq).getquoted() == expected
+
+
+@pytest.mark.parametrize("sep", ["|", "\t", ","])
+def test_copy_text_fields_inverts_copy_dumps(sep):
+    values = ['a"b', "x\\y", "p%sq" % sep, "line\nbreak\ttab", "", None]
+    line = sep.join(copy_dumps(v, "text", sep=sep) for v in values)
+    assert copy_text_fields(line, sep) == values
+    assert copy_text_fields(copy_dumps(["a\"b"], "jsonb", sep=sep), sep) == ['["a\\"b"]']
