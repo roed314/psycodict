@@ -21,10 +21,13 @@ migration note.
 - **Ported from psycopg2 to psycopg 3.** psycodict no longer depends on
   psycopg2, and it re-exports `SQL`, `Identifier`, `Placeholder`, `Literal`,
   `Composable` and `Composed` from `psycodict` so callers need not import a
-  driver directly. *Migration:* install with the `pgbinary` or `pgsource` extra
-  (`pip install "psycodict[pgbinary]"`; psycopg 3.2.4 or newer -- the
+  driver directly. *Migration:* psycopg is a plain dependency, so
+  `pip install psycodict` brings the pure-Python driver for your system
+  `libpq`; add the `pgbinary` extra for the bundled binary build
+  (`pip install "psycodict[pgbinary]"`) or `pgc` for a locally compiled one.
+  The supported range is psycopg 3.x, version 3.2.4 or later -- the
   notification listener relies on psycopg 3.2 APIs and on 3.2.4's
-  notification-delivery fix), and import the SQL composition classes
+  notification-delivery fix. Import the SQL composition classes
   from `psycodict` rather than `psycopg2.sql`. (#88)
 - **The old `join_search` method is removed.** *Migration:* pass `join=` to
   `search` (or `count` / `lucky`) instead; see the joins section of
@@ -52,7 +55,7 @@ migration note.
   *Migration:* pass `include_nones=False` at `create_table` to keep the old
   behavior of omitting `None`-valued keys from result dictionaries. (#103)
 - **Metadata format 1.** The layout of the `meta_*` tables is now versioned
-  (format 0 is the unstamped 0.x baseline; format 1, aligned with this major
+  (format 0 is the unstamped 0.x baseline; format 1, which arrives with this
   release, adds `meta_indexes.whereclause`), stamped in the new `meta_format`
   table and checked on connect.  A format-0 database keeps working — every
   connection warns and operates at the old format, with the format-1 features
@@ -351,8 +354,10 @@ hardening standalone use; the highlights:
   `_approx_most_common` took `reltuples` from a hard-coded `public.nf_fields`
   while taking frequencies from the real table, so on every other table the
   estimate was that table's frequencies multiplied by an unrelated row count.
-  The column type it interpolates now goes through the validated
-  `column_type_sql`.
+  The array type it casts to is now built by the validated
+  `array_cast_type_sql`, which adds the dimension to the data type instead of
+  after the column declaration: appending `[]` to a collated column type gave
+  the unparseable `text COLLATE "C"[]`.
 - **`update_from_file` no longer shares log state between calls.** Its
   `logging` default was a dictionary literal that the method wrote `logid` and
   `aborted` into, so consecutive default calls saw each other's values and a
@@ -361,7 +366,9 @@ hardening standalone use; the highlights:
 - **Random selection edge cases.** `random(query, pick_first=...)` returned
   `None` rather than raising `IndexError` when nothing satisfies the query; a
   projected value of `0`, `False`, `""` or `[]` counts as a result instead of
-  being skipped until `maxtries` ran out; `random_sample` raises `ValueError`
+  being skipped until `maxtries` ran out; a row that exists with SQL `NULL` in
+  the column a scalar projection names returns `None`, as `lucky` does, rather
+  than being mistaken for a missing id; `random_sample` raises `ValueError`
   naming the accepted modes instead of silently returning `None` for an
   unknown one; and a repeatable `choice` sample uses a local
   `random.Random(seed)` rather than reseeding the process-wide generator.
@@ -370,29 +377,86 @@ hardening standalone use; the highlights:
   flag but read paths ignored it, so a count cached before a `restat=False`
   write kept being served afterwards -- verified: a query counted at 67, then
   every matching row changed, still answered 67. Every lookup that would serve
-  a cached answer now goes through one predicate and reports a miss while the
-  flag is false: `quick_count`, `quick_count_distinct` and `_quick_statistic`,
-  which is what makes `count`, `max`, `min` and `sum` compute the answer
-  instead of returning a recorded one. The line is whether a miss costs one
-  bounded query or a rebuild, so these are deliberately not gated: the
-  empty-query `total`, maintained on every write and so exact; the `_status` /
-  `status` / `extra_counts` inventory, which is how `refresh_stats` discovers
-  what to recompute; `_has_stats` / `_has_numstats`, which decide whether a
-  whole statistics family needs computing; and `null_counts`, whose fallback
-  is one full count *per search column*. Gating that last group made
-  `column_counts`, `numstats` and `null_counts` rebuild on every call with
-  nothing to converge on, since only `refresh_stats` restores the flag --
-  measured on the LMFDB, four minutes of downstream suite became over
-  forty-five. **The gap that leaves:** `column_counts`, `numstats` and
-  `null_counts` can still report a value recorded before an unrefreshed
-  write.
+  a cached answer now reports a miss while the flag is false: `quick_count`,
+  `quick_count_distinct` and `_quick_statistic`, which is what makes `count`,
+  `max`, `min` and `sum` compute the answer instead of returning a recorded
+  one. The line is whether a miss costs one bounded query or a rebuild, so
+  these are deliberately not gated: the empty-query `total`, maintained on
+  every write and so exact; the `_status` / `status` / `extra_counts`
+  inventory, which is how `refresh_stats` discovers what to recompute;
+  `_has_stats` / `_has_numstats`, which decide whether a whole statistics
+  family needs computing; and `null_counts`, whose fallback is one full count
+  *per search column*. Gating that last group made `column_counts`, `numstats`
+  and `null_counts` rebuild on every call with nothing to converge on, since
+  only `refresh_stats` restores the flag -- measured on the LMFDB, four minutes
+  of downstream suite became over forty-five. **The gap that leaves:**
+  `column_counts`, `numstats` and `null_counts` can still report a value
+  recorded before an unrefreshed write.
   Closing it needs freshness per statistic rather than one flag per table,
   which is a metadata format change; `refresh_stats()` is the remedy
   meanwhile. A suffixed (`_tmp`, `_oldN`) table is not gated by the live
-  table's flag, since it carries its own caches. The flag is restored only by
-  `refresh_stats()`, inside the transaction that rebuilt the caches, so a
-  failed refresh leaves the table invalid; refreshing a `_tmp` copy does not
-  validate the live table.
+  table's flag, since it carries its own caches.
+- **The flag is the database's, and it is tested in the same statement as the
+  cache.** Each gated lookup carries `AND EXISTS (SELECT 1 FROM meta_tables
+  WHERE name = %s AND stats_valid)` into the `SELECT` that reads the cached
+  row, rather than consulting the `_stats_valid` attribute a table object was
+  built with. That attribute is a copy: another process's `restat=False` write
+  moves the row and not the copy, so a second webserver process would have gone
+  on serving the counts it had cached, and a rolled-back transaction moves the
+  copy and not the row. Testing the flag in one statement and reading the cache
+  in the next would leave a window between two snapshots for a write to commit
+  in, so both readings go into one statement. `count()` on an empty query
+  likewise answers from `meta_tables.total` rather than from `self.total` --
+  a single-row metadata lookup, not a scan -- so a total another process
+  changed is the one served. `_break_stats` and `_restore_stats` now issue
+  their `UPDATE` unconditionally, since a transition skipped because the local
+  copy already said so is a transition skipped on stale information; the row
+  lock that `UPDATE` takes is also what serializes a refresh against concurrent
+  writers, a refresh now claiming the row before it rebuilds anything rather
+  than only restoring it at the end. A reader recording a count, distinct
+  count or statistic it computed on a miss records it only if the
+  `meta_tables` row's `xmin` is unchanged since before it computed, checked
+  under a shared per-table advisory lock that flag transitions take
+  exclusively, so a slow count cannot overwrite a refresh that committed while
+  it ran.
+- **Every replacement and bulk path makes its validity transition, in the
+  transaction that does the work.** `update_from_file` (in place or not),
+  `rewrite`, `reload`, `reload_all`, `reload_revert` and the staged swaps could
+  all change the live data while leaving `stats_valid = true`, so the new gate
+  went on serving the old counts. `_swap_in_tmp` and `reload_final_swap` now
+  take the intended state as an argument and write it with the renames:
+  true when the counts and stats arriving at the live names were rebuilt or
+  loaded for the data arriving with them, false when the old cache companions
+  are kept. A `metafile`'s own `stats_valid` can veto but not vouch: a false
+  there keeps cache files loaded alongside it invalid, and an explicit
+  `restat=True` now rebuilds loaded cache files rather than skipping the
+  refresh when both are present. `reload_revert` invalidates (a backup carries
+  no validity bit of its own) and also recounts the total, and nothing inherits
+  the old live table's flag.
+- **`reload` returns what it prepared, and `reload_all` finalizes that.**
+  `reload_all` runs every reload before any swap, and built each deferred
+  swap's list of relations from the files in the input folder. That is not the
+  list `reload` prepared: a saving table's reload always readies *both* cache
+  companions, refreshing them when a file is missing, so a folder with no
+  `_counts.txt` produced a swap naming only the search table — stranding the
+  refreshed companions under `_tmp` and leaving the old live ones, describing
+  data that had just been replaced, paired with the new data and (once the
+  transitions above were added) marked valid. `reload` now returns a
+  `ReloadPlan` with the exact swap list, the intended `stats_valid` and the
+  resolved `ordered`, and `reload_all` passes it straight through, so
+  preparation and finalization cannot drift apart. `stats_valid` is true only
+  when both cache companions are in the list actually being swapped.
+- **Cache maintenance asks whether the row exists, not whether it may be
+  served.** `_record_count`, `_record_count_distinct` and `_record_statistic`
+  chose between `INSERT` and `UPDATE`/`DELETE` by calling the public lookups,
+  which under the new gate answer "missing" for a row that is physically there
+  -- on every invalid table, which is every table they run on. Each write left
+  a second row behind under a key the rest of the code takes to identify at
+  most one; the plainest case was a write clearing the flag and then
+  duplicating the `{}` total row it maintains. They now use private physical
+  lookups that ignore the flag. This is also the first thing ever to reach
+  `_record_count_distinct`'s update statement, which named a column `stats`
+  that has always been called `stat`.
 - **Bulk paths run `ANALYZE`.** A relation that has just been bulk loaded has
   no planner statistics until autovacuum reaches it, so queries against it are
   costed as though it were tiny. Replacement tables are analyzed while still
@@ -410,10 +474,21 @@ hardening standalone use; the highlights:
   queries across `pg_tables`, `pg_indexes`, `pg_class`, `pg_constraint` and
   `information_schema` -- so with two schemas holding a relation of the same
   name, column discovery could mix their columns, an index or constraint in
-  the other schema counted as present, and `_all_tablenames` listed the name
-  twice. Every one is now filtered to the selected schema, which is bound as a
-  value rather than interpolated. *Migration:* none unless you were relying on
-  psycodict seeing relations outside `public`, which it did only by accident.
+  the other schema counted as present, `_all_tablenames` listed the name
+  twice, and a lock on the other schema's copy refused a write to this one.
+  Every one is now filtered to the selected schema, which is bound as a value
+  rather than interpolated, and the advisory lock that orders cache recording
+  against writes is keyed by the schema-qualified table name, since advisory
+  locks span schemas. The schema goes into `search_path` as one quoted
+  identifier rather than as text (a `search_path` is a comma-separated list,
+  in which a name needing quotes is parsed rather than used), `pg_temp` is
+  named after it so a temporary relation cannot shadow a real one, and
+  `current_schema()` is checked afterwards, since PostgreSQL silently ignores
+  an entry naming a schema that is missing or not accessible. *Migration:*
+  none unless you were relying on psycodict seeing relations outside `public`,
+  which it did only by accident. The schema must exist and the role needs
+  `USAGE` on it; the name `$user` is refused, PostgreSQL substituting the
+  role's name for it even when quoted.
 
 - **`resort()` rebuilds and swaps instead of renumbering in place.** It was a
   disabled no-op (the in-place `UPDATE` of every id stalled replication and left
@@ -423,6 +498,8 @@ hardening standalone use; the highlights:
   key, indexes, constraints, grants and counts/stats companions rebuilt,
   `ANALYZE` run, previous table kept as an `_oldN` backup. **The ids change.**
   A table already ordered reports nothing to do unless `force=True`.
+  `reload_revert()` now marks an `id_ordered` table `out_of_order`, since the
+  restored rows' order state is not kept with the backup.
 - **Row-level writes no longer resort.** `resort=True` on `insert_many`,
   `update`, `copy_from` or an in-place `update_from_file` now raises and points
   at `resort()`, so a small write cannot silently trigger a full-table rebuild;
@@ -433,9 +510,38 @@ hardening standalone use; the highlights:
 - **`finalize_changes()` is removed.** It was a documented public no-op; the
   supported write methods already leave `total`, the order flag and
   `stats_valid` correct when they return.
+- **`resort=False` no longer suppresses the order bookkeeping.** Whether an
+  update can move the id order is now decided from the file's columns rather
+  than from the `resort` option, so an `update_from_file` or `rewrite` that
+  touches a sort column marks the table `out_of_order` even when it was told
+  not to rebuild — on the in-place path, on the replacement path, and through a
+  staged commit. Previously such a write could leave `out_of_order = false`
+  standing, an assertion search code is allowed to act on by replacing
+  `ORDER BY <sort>` with `ORDER BY id`. *Migration:* none; run `resort()` on
+  tables the audit below reports as `MISMATCH`.
+- **A reload that assigns or renumbers ids does not trust loaded cache
+  files.** A `countsfile`/`statsfile` pair was exported for the old ids, so a
+  cached count of a query on `id` described other rows once `resort` (or a
+  search file without ids) renumbered them. Such a reload now leaves
+  `stats_valid` false unless `restat` rebuilds the caches; a reload that is
+  handed cache files it will not load says so rather than dropping them
+  silently. `resort()` renumbers too, so on a table without `saving`, where
+  nothing rebuilds the caches, it ends invalid. *Migration:* run
+  `refresh_stats()` after a `resort()` on such a table.
+- **A `metafile` claiming to be ordered must install a sort.** `reload` now
+  refuses one carrying `id_ordered = true`, `out_of_order = false` and no
+  sort: there is nothing for ascending `id` to follow, so the flags assert an
+  invariant that cannot hold. Previously the rows were numbered by the sort
+  the file was *replacing* and the table went live in exactly the state the
+  audit reports as an error. The check runs before anything is rebuilt or
+  swapped, so a rejected reload leaves the live table untouched. *Migration:*
+  give such a metafile a sort, or let it record `out_of_order = true`.
 - **`scripts/audit_id_order.py`**, a read-only check that streams each
   `id_ordered` table in sort order and reports whether its ids actually
-  increase, since the flag can drift.
+  increase, since the flag can drift. Each table is audited in a read
+  transaction of its own, so one table's error does not poison the rest of the
+  run, and `id_ordered` with no configured sort is reported as an error rather
+  than trivially passing.
 
 - **psycopg is a plain dependency.** `pip install psycodict` now installs a
   working package (pure-Python psycopg using the system `libpq`); `pgbinary`
@@ -453,26 +559,32 @@ hardening standalone use; the highlights:
   not necessarily the reverse) and decouples both format numbers from the
   package major version.
 - **Generic defaults instead of LMFDB ones.** The default database name is
-  `postgres` (libpq's own default) rather than `lmfdb`; deployments name their
-  own database in the config or constructor, as LMFDB already does. The unused
-  `secretsfile` argument to `PostgresDatabase` is removed (secrets-file
-  resolution lives in `Configuration`).
+  `postgres` rather than `lmfdb` -- the maintenance database conventionally
+  created with a PostgreSQL cluster, so the one most likely to exist. (Note
+  that it is not libpq's own default, which is the connection user name.)
+  Deployments name their own database in the config or constructor, as LMFDB
+  already does. The unused `secretsfile` argument to `PostgresDatabase` is
+  removed (secrets-file resolution lives in `Configuration`).
 - **Packaging.** The source distribution is complete -- tests including
   `conftest.py`, the maintenance scripts, the guides and metadata files -- and
   CI unpacks it and runs its database-free tests, so a missing file fails the
   build. The release workflow's actions are pinned to commit SHAs, and the
   install smoke tests assert `importlib.metadata.version == __version__` and run
   `pip check` for both a plain and a binary-extra install.
-
 - **The public API is defined by `__all__`.** Each module now declares the
   names psycodict promises to keep across 1.x, and the API reference documents
-  exactly those (Sphinx `undoc-members` is off). A non-`__all__` name -- even one
-  with a docstring -- is implementation: still importable, so nothing downstream
-  breaks, but not part of the stability promise. `tests/test_public_api.py`
-  freezes the surface so a change to it is deliberate. Versioning.md is rewritten
-  around this, and states that `db[name]` is the canonical table lookup while
-  `db.<name>` is convenience syntax a real database attribute wins over -- so
-  adding a method in a minor release never makes a table unreachable through
+  exactly those (Sphinx `undoc-members` is off). A name absent from `__all__` --
+  even one with a docstring -- is implementation: not part of the stability
+  promise, though **explicit imports of it still resolve**, so
+  `from psycodict.utils import range_formatter` keeps working. *Wildcard*
+  imports do change: `from psycodict.utils import *` now binds only the four
+  curated names rather than every non-underscore module name, so a module that
+  relied on `import *` to pull in a helper may bind fewer names than before.
+  `tests/test_public_api.py` freezes the surface, and checks the wildcard
+  behavior of every module, so a change to either is deliberate. Versioning.md is
+  rewritten around this, and states that `db[name]` is the canonical table lookup
+  while `db.<name>` is convenience syntax a real database attribute wins over --
+  so adding a method in a minor release never makes a table unreachable through
   `db[name]`.
 
 - **No implicit statement timeout from a role name.** A connection as
