@@ -516,19 +516,14 @@ hardening standalone use; the highlights:
   standing, an assertion search code is allowed to act on by replacing
   `ORDER BY <sort>` with `ORDER BY id`. *Migration:* none; run `resort()` on
   tables the audit below reports as `MISMATCH`.
-- **Every write that does not rebuild the caches clears `stats_valid`.**
-  `update_from_file`, `rewrite` and `reload` with `restat=False` (and any
-  replacement that installs cloned, partial or untouched counts and stats
-  beside changed data) now mark the table invalid, in the same transaction as
-  the swap. A `metafile` no longer installs a `stats_valid = true` describing
-  the database it was exported from. Without this a count cached before such a
-  write was still served afterwards, defeating the enforcement above. A
-  `countsfile`/`statsfile` pair counts as fresh only when it was actually
-  loaded and swapped in, which needs `stats.saving`; a reload that is handed
-  cache files it will not load now says so rather than dropping them silently.
-  The rule is deliberately conservative in one place: `resort()` leaves the
-  rows unchanged, so the caches would still be accurate, but on a table
-  without `saving` nothing rebuilds them and it ends invalid. *Migration:* run
+- **A reload that assigns or renumbers ids does not trust loaded cache
+  files.** A `countsfile`/`statsfile` pair was exported for the old ids, so a
+  cached count of a query on `id` described other rows once `resort` (or a
+  search file without ids) renumbered them. Such a reload now leaves
+  `stats_valid` false unless `restat` rebuilds the caches; a reload that is
+  handed cache files it will not load says so rather than dropping them
+  silently. `resort()` renumbers too, so on a table without `saving`, where
+  nothing rebuilds the caches, it ends invalid. *Migration:* run
   `refresh_stats()` after a `resort()` on such a table.
 - **A `metafile` claiming to be ordered must install a sort.** `reload` now
   refuses one carrying `id_ordered = true`, `out_of_order = false` and no

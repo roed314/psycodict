@@ -549,11 +549,10 @@ def test_a_failed_swap_does_not_leave_validity_behind(counted, tmp_path, monkeyp
 
 def test_resort_of_a_non_saving_table_ends_invalid(db, table_factory):
     """
-    Pins the one place the rule is deliberately pessimistic.  ``resort()``
-    renumbers rows without changing them, so the cached counts would still be
-    accurate -- but it goes through the replacement path, which rebuilds the
-    caches only with ``saving`` on and otherwise cannot know they still match.
-    Documented in ``resort``'s docstring: refresh afterwards.
+    ``resort()`` renumbers the rows, so a cached count of a query on ``id``
+    is wrong afterwards, and the replacement path rebuilds the caches only
+    with ``saving`` on.  Documented in ``resort``'s docstring: refresh
+    afterwards.
     """
     table = table_factory(sort=["n"])
     table.insert_many([sample_row(i) for i in [3, 1, 2, 0]])

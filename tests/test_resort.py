@@ -558,3 +558,70 @@ def test_a_metafile_round_trips_a_sort_on_a_quoted_column_name(db, table_factory
     table.copy_to_meta(meta)
     table.reload(data, metafile=meta, resort=False)
     assert db[table.search_table]._sort_orig == [col]
+
+
+# ---------------------------------------------------------------------------
+# reloaded cache files must describe the rows, ids included
+# ---------------------------------------------------------------------------
+
+def _export(table, tmp_path, meta=False):
+    files = {k: str(tmp_path / ("%s.txt" % k)) for k in ["search", "counts", "stats", "meta"]}
+    table.copy_to(files["search"], countsfile=files["counts"], statsfile=files["stats"])
+    if meta:
+        table.copy_to_meta(files["meta"])
+    return files
+
+
+def _true_count(table, query):
+    return table.stats._slow_count(query, record=False)
+
+
+@pytest.fixture
+def saving_pair(table_factory):
+    """Rows with n = 20, 10 in id order, sorted by n, statistics saved."""
+    table = table_factory(columns=[("n", "integer"), ("label", "text")], sort=["n"])
+    table.insert_many([{"n": 20, "label": "a"}, {"n": 10, "label": "b"}])
+    table.stats.saving = True
+    table.stats.refresh_stats()
+    return table
+
+
+def test_reload_keeps_an_exported_invalid_flag(db, saving_pair, tmp_path):
+    query = {"n": 20}
+    assert saving_pair.stats.count(query, record=True) == 1
+    saving_pair.update({"n": 20}, {"n": 30}, restat=False)
+    files = _export(saving_pair, tmp_path, meta=True)
+    saving_pair.reload(files["search"], countsfile=files["counts"],
+                       statsfile=files["stats"], metafile=files["meta"])
+    table = db[saving_pair.search_table]
+    assert table._stats_valid is False
+    assert table.count(query) == _true_count(table, query) == 0
+
+
+@pytest.mark.parametrize("restat", [None, True])
+def test_renumbering_reload_does_not_serve_id_dependent_caches(db, saving_pair, tmp_path, restat):
+    """
+    The cache files were exported for the old ids; resort=True renumbers, so a
+    count keyed on id no longer describes the rows.
+    """
+    query = {"id": saving_pair.lucky({"n": 20}, "id"), "n": 20}
+    assert saving_pair.stats.count(query, record=True) == 1
+    files = _export(saving_pair, tmp_path)
+    saving_pair.reload(files["search"], countsfile=files["counts"],
+                       statsfile=files["stats"], resort=True, restat=restat)
+    table = db[saving_pair.search_table]
+    assert [(r["id"], r["n"]) for r in table.search({}, ["id", "n"], sort=["id"])] == [(1, 10), (2, 20)]
+    assert query["id"] != 2
+    assert table.count(query) == _true_count(table, query) == 0
+    assert table._stats_valid is bool(restat)
+
+
+def test_reload_without_renumbering_trusts_complete_cache_files(db, saving_pair, tmp_path):
+    query = {"id": saving_pair.lucky({"n": 20}, "id"), "n": 20}
+    assert saving_pair.stats.count(query, record=True) == 1
+    files = _export(saving_pair, tmp_path)
+    saving_pair.reload(files["search"], countsfile=files["counts"],
+                       statsfile=files["stats"], resort=False)
+    table = db[saving_pair.search_table]
+    assert table._stats_valid is True
+    assert table.count(query) == 1

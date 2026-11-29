@@ -2046,11 +2046,11 @@ class PostgresTable(PostgresBase):
         disk space for the replacement table, its indexes, the dump file and
         the backup.
 
-        The rows themselves are untouched, so the cached counts and statistics
-        would still be accurate; but the replacement path marks the table
-        invalid unless it rebuilt them, which it does only with ``saving`` on.
-        On a table that does not save statistics, run ``refresh_stats()``
-        afterwards to serve cached counts again.
+        Cached answers to queries on ``id`` describe the old numbering, so the
+        table ends invalid unless the caches are rebuilt, which the replacement
+        path does only with ``saving`` on.  On a table that does not save
+        statistics, run ``refresh_stats()`` afterwards to serve cached counts
+        again.
 
         INPUT:
 
@@ -2217,7 +2217,8 @@ class PostgresTable(PostgresBase):
                 SQL("ANALYZE {0}").format(Identifier(table + suffix)), silent=True
             )
 
-    def _reload_stats_valid(self, tables, countsfile, statsfile, restat, metafile=None, sep="|"):
+    def _reload_stats_valid(self, tables, countsfile, statsfile, restat, metafile=None, sep="|",
+                            ids_reassigned=False):
         """
         Whether a reload leaves the live counts and stats describing the live
         data.
@@ -2239,9 +2240,11 @@ class PostgresTable(PostgresBase):
         And they have to *describe the new data*: either ``restat`` rebuilt
         them from the loaded ``_tmp`` data, or the caller supplied both files
         alongside the search file, which gets the same trust the search file
-        itself gets -- unless ``metafile`` records ``stats_valid`` false.  An
-        export of an invalid table carries its stale cache rows along with
-        that false, and loading them is not rebuilding them.  Failing both,
+        itself gets -- unless ``metafile`` records ``stats_valid`` false, or
+        the reload assigned or renumbered the ids.  An export of an invalid
+        table carries its stale cache rows along with that false, and loading
+        them is not rebuilding them; nor do counts keyed on the old ids
+        describe renumbered rows.  Failing both,
         what is swapped in is an empty clone (nothing lost, but nothing
         vouched for either) or, if some earlier operation left a ``_tmp`` copy
         behind, a relation this reload never wrote.  Without ``saving``, no
@@ -2256,6 +2259,9 @@ class PostgresTable(PostgresBase):
         - ``restat`` -- as passed to :meth:`reload`, before or after its
           ``None`` is resolved; both give the same answer
         - ``sep`` -- the separator used in ``metafile``
+        - ``ids_reassigned`` -- whether this reload assigned or renumbered the
+          ids, so that loaded cache files, exported for the old ids, may hold
+          wrong answers to queries on ``id``
         """
         if not self.stats.saving:
             return False
@@ -2265,7 +2271,7 @@ class PostgresTable(PostgresBase):
             restat = countsfile is None or statsfile is None
         if restat:
             return True
-        if countsfile is None or statsfile is None:
+        if countsfile is None or statsfile is None or ids_reassigned:
             return False
         return self._metafile_stats_valid(metafile, sep) is not False
 
@@ -2559,6 +2565,8 @@ class PostgresTable(PostgresBase):
         - ``restat`` -- whether to refresh statistics afterward, including
             any loaded from ``countsfile`` and ``statsfile``.  Default behavior
             is to refresh stats if either countsfile or statsfile is missing.
+            Loaded cache files are not marked valid when this reload assigns
+            or renumbers the ids, since they were exported for the old ones.
         - ``final_swap`` -- whether to perform the final swap exchanging the
             temporary table with the live one.  Deferring it defers the
             validity transition too, so pass the returned plan's ``tables``,
@@ -2730,7 +2738,8 @@ class PostgresTable(PostgresBase):
                 plan = ReloadPlan(
                     tables=list(tables),
                     stats_valid=self._reload_stats_valid(
-                        tables, countsfile, statsfile, restat, metafile, sep
+                        tables, countsfile, statsfile, restat, metafile, sep,
+                        ids_reassigned=bool(addedid or ordered),
                     ),
                     ordered=bool(ordered),
                 )
