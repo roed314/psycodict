@@ -1797,6 +1797,7 @@ SELECT table_name, row_estimate, total_bytes, index_bytes, toast_bytes,
             if not (ok and ok[0] in ["y", "Y"]):
                 return
         with DelayCommit(self, silence=True):
+            self._lock_stats_recorders(name)
             table.cleanup_from_reload()
             indexes = list(self._execute(
                 SQL("SELECT index_name FROM meta_indexes WHERE table_name = %s"),
@@ -1997,6 +1998,7 @@ SELECT table_name, row_estimate, total_bytes, index_bytes, toast_bytes,
                     physical_table_name(new_name, component, lifecycle)
                 )
         with DelayCommit(self, silence=True):
+            self._lock_stats_recorders(old_name)
             table = self[old_name]
             # first rename indexes and constraints
             icols = [Identifier(s) for s in ["index_name", "table_name"]]

@@ -415,6 +415,35 @@ class PostgresBase():
                 self.conn.commit()
         return cur
 
+    def _lock_stats_recorders(self, search_table):
+        """
+        Take, until this transaction ends, the exclusive side of the advisory
+        lock that a reader holds shared while it checks and records a cached
+        value (see :meth:`PostgresStatsTable._may_record`).
+
+        The lock order is: this lock before any lock on ``search_table``'s
+        ``meta_tables`` row or on its counts and stats relations, in every
+        transaction that writes them.  Every helper that writes the row takes
+        it first (advisory transaction locks are reentrant), so the rule holds
+        however many of them a write path calls, in whatever order.  An
+        advisory lock rather than a row lock because ``SELECT ... FOR SHARE``
+        needs ``UPDATE``, and the webserver role has only ``SELECT`` there.
+        """
+        self._execute(
+            SQL("SELECT pg_advisory_xact_lock(hashtext('psycodict.stats'), hashtext(quote_ident(%s) || '.' || quote_ident(%s)))"),
+            [self._db.schema, search_table],
+            silent=True,
+        )
+
+    def _write_meta_row(self, search_table, statement, values, silent=None):
+        """
+        Execute ``statement``, which writes ``search_table``'s ``meta_tables``
+        row, after :meth:`_lock_stats_recorders` and in its transaction.
+        """
+        with DelayCommit(self):
+            self._lock_stats_recorders(search_table)
+            return self._execute(statement, values, silent=silent)
+
     def _table_exists(self, tablename):
         """
         Check whether the specified table exists
@@ -1529,6 +1558,8 @@ class PostgresBase():
                 )
 
         with DelayCommit(self, silence=True):
+            if meta_name == "meta_tables":
+                self._lock_stats_recorders(search_table)
             # delete the current columns
             self._execute(
                 SQL("DELETE FROM {} WHERE {} = %s").format(meta_name_sql, table_name_sql),
@@ -1588,6 +1619,8 @@ class PostgresBase():
             version = max(0, currentversion - 1)
 
         with DelayCommit(self, silence=True):
+            if meta_name == "meta_tables":
+                self._lock_stats_recorders(search_table)
             # delete current rows
             self._execute(
                 SQL("DELETE FROM {} WHERE {} = %s").format(meta_name_sql, table_name_sql),

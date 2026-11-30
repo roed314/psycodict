@@ -1185,3 +1185,322 @@ def test_a_reader_does_not_wait_for_an_open_write_to_record(cached_table, other_
 
     assert reader.stats.count(query, record=True) == 1
     assert cached_table.stats._cached_count(query) == 1
+
+
+def test_random_does_not_record_a_count_a_refresh_has_replaced(
+    cached_table, other_handle, monkeypatch
+):
+    """
+    ``random`` counts its matches as a side effect and records them, so it is
+    a reader computing then recording like ``count``.
+    """
+    query = {"flag": True}
+    assert cached_table.stats.count(query, record=True) == NFLAGGED
+    cached_table.update({"label": "l0"}, {"flag": False}, restat=False)
+
+    reader = twin(cached_table, other_handle)
+    reader.stats.saving = True
+    original = reader.stats._record_count
+    paused = []
+
+    def write_then_record(*args, **kwds):
+        if not paused:
+            paused.append(True)
+            cached_table.update({"label": "l3"}, {"flag": False}, restat=True)
+        return original(*args, **kwds)
+
+    monkeypatch.setattr(reader.stats, "_record_count", write_then_record)
+    assert reader.random(query) is not None
+    assert paused
+
+    truth = cached_table.stats._slow_count(query, record=False)
+    assert truth == NFLAGGED - 2
+    assert stats_valid_in_meta(cached_table) is True
+    assert cached_table.stats.quick_count(query) in (None, truth)
+
+
+@pytest.mark.parametrize("builder", ["add_stats", "add_numstats"])
+def test_a_family_builder_does_not_record_what_a_refresh_replaced(
+    cached_table, other_handle, monkeypatch, builder
+):
+    """
+    ``add_stats`` and ``add_numstats`` compute a whole family and then replace
+    its rows; a write and refresh committing in between must win.
+    """
+    reader = twin(cached_table, other_handle)
+    reader.stats.saving = True
+    if builder == "add_stats":
+        hook, build, label = "_compute_stats", lambda: reader.stats.add_stats(["flag"]), "l0"
+    else:
+        hook, build, label = "_compute_numstats", lambda: reader.stats.add_numstats("n", ["flag"]), "l198"
+    original = getattr(reader.stats, hook)
+
+    def compute_then_write(*args, **kwds):
+        rows = list(original(*args, **kwds))
+        cached_table.update({"label": label}, {"flag": False}, restat=True)
+        return rows
+
+    monkeypatch.setattr(reader.stats, hook, compute_then_write)
+    build()
+
+    assert stats_valid_in_meta(cached_table) is True
+    if builder == "add_stats":
+        assert cached_table.stats.column_counts("flag")[True] == NFLAGGED - 1
+    else:
+        assert cached_table.stats.numstats("n", ["flag"])[(True,)]["max"] == 195
+
+
+def _wait_until_waiting(pid):
+    """
+    Return once backend ``pid`` is waiting for a lock: a condition, polled from
+    a third connection, not a guess at how long that takes.
+    """
+    import psycopg
+    from conftest import _connection_kwargs
+
+    with psycopg.connect(autocommit=True, **_connection_kwargs()) as conn:
+        deadline = time.time() + TIMEOUT
+        while time.time() < deadline:
+            cur = conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = %s AND NOT granted)", [pid]
+            )
+            if cur.fetchone()[0]:
+                return
+            time.sleep(0.01)
+    raise AssertionError("backend %s never waited for a lock" % pid)
+
+
+@pytest.mark.parametrize("write", ["update", "upsert"])
+def test_a_write_past_its_meta_update_does_not_deadlock_a_refresh(
+    cached_table, other_handle, write
+):
+    """
+    The writer has already written ``meta_tables`` (order or total) when a
+    refresh starts; the refresh waits for it and both complete.
+    """
+    cached_table._set_ordered()  # so that update's _break_order writes the row
+    writer = twin(cached_table, other_handle)
+    if write == "update":
+        target, hook = writer, "_break_order"
+    else:
+        target, hook = writer.stats, "_update_total"
+
+    def run_write():
+        if write == "update":
+            writer.update({"label": "l0"}, {"flag": False}, restat=False)
+        else:
+            writer.upsert({"label": "new"}, {"n": 1000, "flag": True})
+    original = getattr(target, hook)
+    reached, go = threading.Event(), threading.Event()
+
+    def pause(*args, **kwds):
+        result = original(*args, **kwds)
+        reached.set()
+        go.wait(TIMEOUT)
+        return result
+
+    setattr(target, hook, pause)
+    failures = []
+
+    def start(fn):
+        def body():
+            try:
+                fn()
+            except Exception as err:  # pragma: no cover - reported below
+                failures.append(err)
+        thread = threading.Thread(target=body)
+        thread.start()
+        return thread
+
+    write_thread = start(run_write)
+    refresh_thread = None
+    try:
+        assert reached.wait(TIMEOUT)
+        pid = cached_table.conn.info.backend_pid
+        refresh_thread = start(cached_table.stats.refresh_stats)
+        _wait_until_waiting(pid)
+    finally:
+        go.set()
+        write_thread.join(TIMEOUT)
+        if refresh_thread is not None:
+            refresh_thread.join(TIMEOUT)
+    assert not write_thread.is_alive() and not refresh_thread.is_alive()
+    assert not failures, failures
+    assert stats_valid_in_meta(cached_table) is True
+
+
+def test_a_restat_reload_keeps_the_imported_stat_families(db, table_factory, tmp_path):
+    """
+    A refresh of loaded cache files rebuilds the families the *file* lists,
+    not the (here empty) inventory of the live table being replaced.
+    """
+    from conftest import COLUMNS
+
+    source = table_factory()
+    name = source.search_table
+    source.insert_many([sample_row(i) for i in range(10)])
+    source.stats.saving = True
+    source.stats.add_stats(["flag"])
+    source.stats.add_numstats("n", ["flag"])
+    folder = tmp_path / "export"
+    db.copy_to([name], str(folder))
+
+    db.drop_table(name, force=True)
+    db.create_table(name, COLUMNS, label_col="label", sort=["n"])
+    db[name].stats.saving = True
+    db.reload_all(str(folder), restat=True)
+
+    live = db[name]
+    stat_cmds, _, nstat_cmds = live.stats._status()
+    assert (["flag"], [], [], None) in [tuple(cmd) for cmd in stat_cmds]
+    assert ("n", ["flag"], [], [], None) in nstat_cmds
+    assert stats_valid_in_meta(live) is True
+    assert live.stats.quick_count({"flag": True}) == 4
+
+
+@pytest.fixture
+def webserver_role(db):
+    """
+    A login role, granted what ``LMFDBGrantPolicy`` gives ``webserver``.
+    """
+    import uuid
+
+    name = "psycodict_test_web_%s" % uuid.uuid4().hex[:8]
+    try:
+        db._execute(SQL("CREATE ROLE {0} LOGIN").format(Identifier(name)))
+    except Exception:
+        db.conn.rollback()
+        pytest.skip("this test user may not create roles")
+    yield name
+    db._execute(SQL("DROP OWNED BY {0}").format(Identifier(name)))
+    db._execute(SQL("DROP ROLE {0}").format(Identifier(name)))
+
+
+def test_count_distinct_answers_when_it_may_not_update_the_cache(
+    cached_table, config, webserver_role
+):
+    from psycodict.database import PostgresDatabase
+
+    grants = [(cached_table.search_table, "SELECT")]
+    grants += [(meta, "SELECT") for meta in (
+        "meta_tables", "meta_tables_hist", "meta_indexes", "meta_indexes_hist",
+        "meta_constraints", "meta_constraints_hist", "meta_format",
+    )]
+    grants += [(rel, "SELECT, INSERT") for rel in (cached_table.stats.counts, cached_table.stats.stats)]
+    for rel, privileges in grants:
+        if cached_table._table_exists(rel):
+            cached_table._execute(SQL("GRANT " + privileges + " ON TABLE {0} TO {1}").format(
+                Identifier(rel), Identifier(webserver_role)))
+
+    query = {"flag": True}
+    web = PostgresDatabase(config=config, user=webserver_role)
+    try:
+        table = web[cached_table.search_table]
+        table.stats.saving = True
+        assert table.stats.count_distinct("n", query, record=True) == NFLAGGED
+        cached_table.update({"label": "l0"}, {"flag": False}, restat=False)
+        # The recorded row is now stale and replacing it needs UPDATE.
+        assert table.stats.count_distinct("n", query, record=True) == NFLAGGED - 1
+    finally:
+        web.conn.close()
+
+
+@pytest.mark.parametrize("isolation,nested,recorded", [
+    ("REPEATABLE READ", True, False),
+    ("READ COMMITTED", True, True),
+    ("REPEATABLE READ", False, True),
+])
+def test_recording_from_an_older_snapshot(
+    cached_table, other_handle, isolation, nested, recorded
+):
+    """
+    Under REPEATABLE READ inside an open transaction every statement sees the
+    transaction's snapshot, so the generation check cannot see a later write
+    and recording is skipped.  On its own the recording transaction is started
+    READ COMMITTED, and records.
+    """
+    query = {"n": {"$lt": 10}}
+    reader = twin(cached_table, other_handle)
+    reader.stats.saving = True
+    reader._execute(SQL(
+        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL " + isolation))
+
+    with DelayCommit(reader, active=nested):
+        reader._execute(SQL("SELECT 1"))
+        cached_table.delete({"n": 0}, restat=True)
+        reader.stats.count(query, record=True)
+
+    truth = cached_table.stats._slow_count(query, record=False)
+    assert truth == 9
+    served = cached_table.stats.quick_count(query)
+    assert served in (None, truth)
+    assert (served is not None) is recorded
+
+
+def _every_answer(table):
+    """
+    Each reader path that computes and records on a miss, called once.
+    """
+    flagged = {"flag": True}
+    formatter = {"flag": str}
+    query_formatter = {"flag": lambda v: "flag=%s" % v}
+    headers, data = table.stats._get_values_counts(
+        ["flag"], {}, False, formatter, query_formatter, "?")
+    label = table.random({"n": {"$lt": 50}})
+    return {
+        "column_counts": table.stats.column_counts("flag"),
+        "numstats": dict(table.stats.numstats("n", ["flag"])),
+        "values_counts": (sorted(headers), {k: dict(v) for k, v in data.items()}),
+        "total_avg": table.stats._get_total_avg(["flag"], {}, False, False),
+        "count": table.stats.count(flagged, record=True),
+        "count_distinct": table.stats.count_distinct("n", flagged, record=True),
+        "max": table.stats.max("n", flagged),
+        "min": table.stats.min("n", flagged),
+        "sum": table.stats.sum("n", flagged),
+        "random": table.lucky({"label": label}, "n") < 50,
+        "null_counts": table.stats.null_counts(),
+    }
+
+
+def _nothing_recorded(table):
+    from psycodict.encoding import Json
+
+    ccols, cvals = Json(["flag"]), Json([True])
+    stats = table.stats
+    assert stats._cached_count({"flag": True}) is None
+    assert stats._cached_count({"n": {"$lt": 50}}) is None
+    assert stats._cached_count_distinct(["n"], {"flag": True}) is None
+    for kind in ("max", "min", "sum"):
+        assert stats._cached_statistic("n", ccols, cvals, kind) == (False, None)
+    assert not stats._has_stats(Json(["flag"]), Json([]), Json([]), None)
+    assert not stats._has_numstats(Json(["n"]), Json(["flag"]), Json([]), None)
+
+
+@pytest.mark.parametrize("mode", ["writer open", "repeatable read"])
+def test_a_skipped_recording_does_not_change_the_answer(cached_table, other_handle, mode):
+    """
+    Whatever stops a reader recording -- a writer's transaction holding the
+    lock, or a snapshot the check cannot see past -- it still answers with
+    what it computed, exactly as a cache read would have given it.
+    """
+    reader = twin(cached_table, other_handle)
+    reader.stats.saving = True
+    if mode == "writer open":
+        with DelayCommit(cached_table):
+            cached_table._break_stats()
+            answers = _every_answer(reader)
+            _nothing_recorded(cached_table)
+    else:
+        reader._execute(SQL(
+            "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+        with DelayCommit(reader):
+            answers = _every_answer(reader)
+        _nothing_recorded(cached_table)
+
+    from psycodict.encoding import Json
+
+    # The same calls, now free to record, read back what they stored.
+    expected = _every_answer(cached_table)
+    assert cached_table.stats._has_stats(Json(["flag"]), Json([]), Json([]), None)
+    assert answers == expected
+    assert answers["column_counts"] == {True: NFLAGGED, False: 200 - NFLAGGED}

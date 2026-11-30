@@ -385,5 +385,6 @@ def test_the_stats_recorder_lock_is_per_schema(shadowed_pair):
     mine._execute(SQL("SET lock_timeout = '5s'"))
     generation = mine.stats._cache_generation()
     with DelayCommit(public):
-        public._lock_stats_recorders()
+        public._lock_stats_recorders(public.search_table)
         assert mine.stats._may_record(generation)
+
