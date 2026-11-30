@@ -1210,9 +1210,10 @@ class PostgresTable(PostgresBase):
         the ``UPDATE`` takes a row lock on this table's ``meta_tables`` row
         that is held to the end of the transaction, so a writer and a refresh
         that overlap are ordered by it rather than racing (see
-        :meth:`PostgresStatsTable.refresh_stats`).  It also takes
-        :meth:`_lock_stats_recorders`, so that a reader cannot record a value
-        it computed earlier while this transaction is open.
+        :meth:`PostgresStatsTable.refresh_stats`).  Like every write of the
+        row it takes :meth:`_lock_stats_recorders` first, so that a reader
+        cannot record a value it computed earlier while this transaction is
+        open.
 
         INPUT:
 
@@ -1220,40 +1221,8 @@ class PostgresTable(PostgresBase):
           live data.
         """
         updater = SQL("UPDATE meta_tables SET stats_valid = %s WHERE name = %s")
-        with DelayCommit(self, silence=True):
-            self._lock_stats_recorders()
-            self._execute(updater, [valid, self.search_table], silent=True)
+        self._write_meta_row(self.search_table, updater, [valid, self.search_table], silent=True)
         self._stats_valid = valid
-
-    def _lock_stats_recorders(self):
-        """
-        Take the exclusive side of the advisory lock that a reader's cache
-        recording holds shared (see :meth:`PostgresStatsTable._may_record`),
-        until this transaction ends.
-
-        An advisory lock rather than a row lock on ``meta_tables`` because
-        ``SELECT ... FOR SHARE`` needs ``UPDATE`` privilege, and the webserver
-        role that records counts has only ``SELECT`` there.  Take it before
-        touching a counts or stats relation in the same transaction: a reader
-        holding the shared side may be waiting on that relation.
-        """
-        key, values = self._stats_recorder_key()
-        self._execute(
-            SQL("SELECT pg_advisory_xact_lock({0})").format(key), values, silent=True
-        )
-
-    def _stats_recorder_key(self):
-        """
-        The key of the lock in :meth:`_lock_stats_recorders`, as SQL and its
-        parameters.
-
-        Advisory locks are per database, not per schema, so the key names the
-        table by its schema-qualified name.
-        """
-        return (
-            SQL("hashtext('psycodict.stats'), hashtext(quote_ident(%s) || '.' || quote_ident(%s))"),
-            [self._db.schema, self.search_table],
-        )
 
     def _break_stats(self):
         """
@@ -1281,7 +1250,7 @@ class PostgresTable(PostgresBase):
         claiming a flag the database does not have.
         """
         updater = SQL("UPDATE meta_tables SET out_of_order = true WHERE name = %s")
-        self._execute(updater, [self.search_table], silent=True)
+        self._write_meta_row(self.search_table, updater, [self.search_table], silent=True)
         self._out_of_order = True
 
     def _forbid_row_level_resort(self, resort, method):
@@ -1924,6 +1893,21 @@ class PostgresTable(PostgresBase):
         finally:
             self._log_db_change("insert_many", aborted=aborted, logid=logid, nrows=len(search_data))
 
+    @staticmethod
+    def _require_id_orderable(sort):
+        """
+        Raise a ValueError if ascending ``id`` cannot follow ``sort``.
+
+        A rebuild hands out ascending ids in sort order, so a descending
+        ``id`` term would be contradicted by the very ids it assigns.
+        """
+        for term in sort or []:
+            if not isinstance(term, str) and term[0] == "id" and term[1] == -1:
+                raise ValueError(
+                    "Sort %s has a descending id term, which ascending ids cannot "
+                    "follow; it cannot be id_ordered" % (sort,)
+                )
+
     def _generate_sorted_ids(self, suffix="", sort=None):
         """
         Rebuild ``{search}{suffix}`` so that ascending ``id`` follows the
@@ -1963,6 +1947,7 @@ class PostgresTable(PostgresBase):
             raise ValueError(
                 "Cannot resort %s: it has no configured sort" % (self.search_table,)
             )
+        self._require_id_orderable(sort)
         order = self._sort_str(sort)
         cols, _, has_id = self._column_types(target)
         if not has_id:
@@ -2072,6 +2057,13 @@ class PostgresTable(PostgresBase):
         ``True`` if the table was rebuilt, ``False`` if it was already ordered
         and ``force`` was not set.
         """
+        # The stored flags, since a rolled-back transaction can leave the
+        # cached ones claiming an order the table does not have.
+        self._id_ordered, self._out_of_order = self._execute(
+            SQL("SELECT id_ordered, out_of_order FROM meta_tables WHERE name = %s"),
+            [self.search_table],
+            silent=True,
+        ).fetchone()
         if not self._id_ordered:
             raise ValueError(
                 "%s is not id_ordered; call set_sort() to give it a sort before "
@@ -2112,9 +2104,12 @@ class PostgresTable(PostgresBase):
         """
         with DelayCommit(self, silence=True):
             updater = SQL("UPDATE meta_tables SET (id_ordered, out_of_order) = (%s, %s) WHERE name = %s")
-            self._execute(updater, [True, False, self.search_table])
+            self._write_meta_row(self.search_table, updater, [True, False, self.search_table])
             self._id_ordered = True
             self._out_of_order = False
+            # Conservative rather than restoring: out_of_order only costs an
+            # explicit ORDER BY, and resort() rereads the stored flags.
+            self._db._on_rollback(partial(setattr, self, "_out_of_order", True))
 
     def _write_header_lines(self, F, cols, sep="|", include_id=True):
         """
@@ -2326,7 +2321,7 @@ class PostgresTable(PostgresBase):
         self._analyze(tables, "_tmp")
         backup_number = self._next_backup_number()
         with DelayCommit(self, silence=True):
-            # Before the renames, for the lock order in _lock_stats_recorders.
+            # Before the renames, for the lock order (see _lock_stats_recorders).
             self._set_stats_valid(stats_valid)
             self._swap(tables, "", "_old" + str(backup_number))
             self._swap(tables, "_tmp", "")
@@ -2704,6 +2699,8 @@ class PostgresTable(PostgresBase):
                             "ascending id to follow.  Give the metafile a sort, "
                             "or let it record out_of_order = true." % (metafile,)
                         )
+                    if meta_ordered:
+                        self._require_id_orderable(resort_sort)
                     resort = bool(resort) and meta_ordered and not meta_out_of_order
                 elif resort and not self._id_ordered:
                     # this table doesn't need to be sorted
@@ -2739,7 +2736,9 @@ class PostgresTable(PostgresBase):
                     # Loaded cache files are rebuilt too when restat was
                     # asked for: they may be an export of stale caches.
                     if restat:
-                        self.stats.refresh_stats(suffix=suffix)
+                        self.stats.refresh_stats(
+                            suffix=suffix, families_from=suffix if statsfile is not None else ""
+                        )
 
                 if self.stats.counts in tables:
                     # create index on counts table
@@ -2843,7 +2842,22 @@ class PostgresTable(PostgresBase):
             [self.search_table],
         ).fetchone()
         table = self._db._search_table_class_(self._db, *tabledata)
+        previous = self._db.tables.get(self.search_table)
         self._db.tables[self.search_table] = table
+        if previous is not None:
+            self._db._on_rollback(
+                partial(self._unregister_replacement, previous, table)
+            )
+
+    def _unregister_replacement(self, previous, replacement):
+        """
+        Undo, after a rollback, ``reload_final_swap``'s registration of an
+        object describing the swapped-in table: the old relations are back, so
+        the object registered before describes them.  ``replacement`` may
+        still be held by a caller, so its ordering claim is withdrawn too.
+        """
+        self._db.tables[self.search_table] = previous
+        replacement._out_of_order = True
 
     def drop_tmp(self):
         """
@@ -2904,7 +2918,7 @@ class PostgresTable(PostgresBase):
             # true of caches that were invalid when they were backed up, so
             # the flag is cleared and a refresh is what earns it back.  Marked
             # here, with the renames, so the two commit together, and before
-            # them for the lock order in _lock_stats_recorders.
+            # them for the lock order (see _lock_stats_recorders).
             self._set_stats_valid(False)
             if self._id_ordered:
                 self._break_order()
@@ -2991,6 +3005,7 @@ class PostgresTable(PostgresBase):
         "drop_pkeys",
         "restore_pkeys",
         "set_sort",
+        "resort",
         "set_label",
         "set_importance",
         "reload",
@@ -3629,14 +3644,19 @@ class PostgresTable(PostgresBase):
           If ``sort`` is ``None``, then ``id_ordered`` will be set to ``False``.
         - ``resort`` -- whether to resort the table ids when changing the sort to a non None value
           and if id_ordered=True
+
+        A descending ``id`` term is refused with ``id_ordered``, since ascending
+        ids cannot follow it.
         """
+        if sort and id_ordered:
+            self._require_id_orderable(sort)
         self._set_sort(sort)
         with DelayCommit(self, silence=True):
             sort_json = Json(sort) if sort else None
             self._id_ordered = id_ordered if sort else False
-            self._execute(SQL(
+            self._write_meta_row(self.search_table, SQL(
                 "UPDATE meta_tables SET (sort, id_ordered) = (%s, %s) WHERE name = %s"),
-                          [sort_json, self._id_ordered, self.search_table])
+                [sort_json, self._id_ordered, self.search_table])
             self._break_order() # set out_order = False
 
             if sort:
@@ -3660,7 +3680,7 @@ class PostgresTable(PostgresBase):
         if not (label_col is None or label_col in self.search_cols):
             raise ValueError("%s is not a search column" % label_col)
         modifier = SQL("UPDATE meta_tables SET label_col = %s WHERE name = %s")
-        self._execute(modifier, [label_col, self.search_table])
+        self._write_meta_row(self.search_table, modifier, [label_col, self.search_table])
         self._label_col = label_col
 
     def get_label(self):
@@ -3764,6 +3784,14 @@ class PostgresTable(PostgresBase):
                     % (self.search_table, name)
                 )
             with DelayCommit(self, silence=True):
+                # It deletes counts and stats rows, so it takes the lock first;
+                # touching the row also turns away a reader still holding a
+                # count of the column it computed before the drop.
+                self._write_meta_row(
+                    self.search_table,
+                    SQL("UPDATE meta_tables SET name = name WHERE name = %s"),
+                    [self.search_table],
+                )
                 self.column_description(name, drop=True)
                 if name in self.search_cols:
                     table = self.search_table
@@ -3809,7 +3837,7 @@ class PostgresTable(PostgresBase):
         Use this method to mark a table important or not important.
         """
         updater = SQL("UPDATE meta_tables SET important = %s WHERE name = %s")
-        self._execute(updater, [importance, self.search_table])
+        self._write_meta_row(self.search_table, updater, [importance, self.search_table])
 
 
 class StagedWriteContext():
