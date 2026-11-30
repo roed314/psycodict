@@ -2139,13 +2139,14 @@ ORDER BY v.ord LIMIT %s"""
                                 curlevel.append((colvec + col, j))
                     level += 1
 
-    def _status(self, reset_None_to_1=False):
+    def _status(self, reset_None_to_1=False, suffix=""):
         """
         Returns information that can be used to recreate the statistics table.
 
         INPUT:
 
         - ``reset_None_to_1`` -- change threshold None to 1 in the stored statistics
+        - ``suffix`` -- read the stats table with this suffix appended
 
         OUTPUT:
 
@@ -2155,7 +2156,7 @@ ORDER BY v.ord LIMIT %s"""
         """
         selecter = SQL(
             "SELECT cols, constraint_cols, constraint_values, threshold FROM {0} WHERE stat = %s"
-        ).format(Identifier(self.stats))
+        ).format(Identifier(self.stats + suffix))
         stat_cmds = list(self._execute(selecter, ["total"]))
         split_cmds = list(self._execute(selecter, ["split_total"]))
         nstat_cmds = []
@@ -2178,7 +2179,7 @@ ORDER BY v.ord LIMIT %s"""
                         L[i] = tuple(newval)
         return stat_cmds, split_cmds, nstat_cmds
 
-    def refresh_stats(self, total=True, reset_None_to_1=False, suffix=""):
+    def refresh_stats(self, total=True, reset_None_to_1=False, suffix="", families_from=""):
         """
         Regenerate stats and counts, using rows with ``stat = "total"`` in the stats
         table to determine which stats to recompute, and the rows with ``extra = True``
@@ -2191,6 +2192,9 @@ ORDER BY v.ord LIMIT %s"""
         - ``reset_None_to_1`` -- change threshold None to 1 in stored statistics
         - ``suffix`` -- appended to the table name when computing and storing stats.
             Used when reloading a table.
+        - ``families_from`` -- the suffix of the stats table whose statistics
+            families are rebuilt: the live one by default, ``suffix`` when it
+            holds a loaded stats file.
 
         A live refresh claims the table's ``meta_tables`` row before it starts,
         by marking it invalid, and marks it valid again only at the end -- so
@@ -2217,7 +2221,7 @@ ORDER BY v.ord LIMIT %s"""
             if not suffix:
                 self.table._break_stats()
             # Determine the stats and counts currently recorded
-            stat_cmds, split_cmds, nstat_cmds = self._status(reset_None_to_1)
+            stat_cmds, split_cmds, nstat_cmds = self._status(reset_None_to_1, suffix=families_from)
             col_value_dict = self.extra_counts(include_counts=False, suffix=suffix)
 
             # Delete all stats and counts

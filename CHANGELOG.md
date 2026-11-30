@@ -424,7 +424,8 @@ hardening standalone use; the highlights:
   are kept. A `metafile`'s own `stats_valid` can veto but not vouch: a false
   there keeps cache files loaded alongside it invalid, and an explicit
   `restat=True` now rebuilds loaded cache files rather than skipping the
-  refresh when both are present. `reload_revert` invalidates (a backup carries
+  refresh when both are present, replaying the statistics families the loaded
+  stats file lists. `reload_revert` invalidates (a backup carries
   no validity bit of its own) and also recounts the total, and nothing inherits
   the old live table's flag.
 - **`reload` returns what it prepared, and `reload_all` finalizes that.**

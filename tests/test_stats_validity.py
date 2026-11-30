@@ -1329,6 +1329,35 @@ def test_a_write_past_its_meta_update_does_not_deadlock_a_refresh(
     assert stats_valid_in_meta(cached_table) is True
 
 
+def test_a_restat_reload_keeps_the_imported_stat_families(db, table_factory, tmp_path):
+    """
+    A refresh of loaded cache files rebuilds the families the *file* lists,
+    not the (here empty) inventory of the live table being replaced.
+    """
+    from conftest import COLUMNS
+
+    source = table_factory()
+    name = source.search_table
+    source.insert_many([sample_row(i) for i in range(10)])
+    source.stats.saving = True
+    source.stats.add_stats(["flag"])
+    source.stats.add_numstats("n", ["flag"])
+    folder = tmp_path / "export"
+    db.copy_to([name], str(folder))
+
+    db.drop_table(name, force=True)
+    db.create_table(name, COLUMNS, label_col="label", sort=["n"])
+    db[name].stats.saving = True
+    db.reload_all(str(folder), restat=True)
+
+    live = db[name]
+    stat_cmds, _, nstat_cmds = live.stats._status()
+    assert (["flag"], [], [], None) in [tuple(cmd) for cmd in stat_cmds]
+    assert ("n", ["flag"], [], [], None) in nstat_cmds
+    assert stats_valid_in_meta(live) is True
+    assert live.stats.quick_count({"flag": True}) == 4
+
+
 @pytest.fixture
 def webserver_role(db):
     """

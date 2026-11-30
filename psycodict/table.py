@@ -2452,7 +2452,9 @@ class PostgresTable(PostgresBase):
                     # Loaded cache files are rebuilt too when restat was
                     # asked for: they may be an export of stale caches.
                     if restat:
-                        self.stats.refresh_stats(suffix=suffix)
+                        self.stats.refresh_stats(
+                            suffix=suffix, families_from=suffix if statsfile is not None else ""
+                        )
 
                 if self.stats.counts in tables:
                     # create index on counts table
