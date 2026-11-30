@@ -491,6 +491,7 @@ def test_staged_blocks_schema_changes(db, filled_table):
             lambda: staged.set_sort(["label"]),
             lambda: staged.reload("nofile"),
             lambda: staged.reload_revert(),
+            lambda: staged.resort(force=True),
             lambda: staged.staged(),
             lambda: staged.staged_force_swap(),
         ]:

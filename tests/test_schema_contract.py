@@ -385,5 +385,32 @@ def test_the_stats_recorder_lock_is_per_schema(shadowed_pair):
     mine._execute(SQL("SET lock_timeout = '5s'"))
     generation = mine.stats._cache_generation()
     with DelayCommit(public):
-        public._lock_stats_recorders()
+        public._lock_stats_recorders(public.search_table)
         assert mine.stats._may_record(generation)
+
+
+@pytest.mark.parametrize("writer_quotes", [False, True])
+def test_the_stats_recorder_lock_ignores_quote_all_identifiers(
+    table_factory, config, writer_quotes
+):
+    """
+    Two sessions that differ in ``quote_all_identifiers`` still take the same
+    lock for the same table: a key built with ``quote_ident`` did not.
+    """
+    from psycodict.utils import DelayCommit
+
+    writer = table_factory()
+    other = PostgresDatabase(config=config)
+    try:
+        reader = other[writer.search_table]
+        setting = "on" if writer_quotes else "off"
+        writer._execute(SQL("SET quote_all_identifiers = " + setting))
+        other._execute(SQL("SET quote_all_identifiers = " + ("off" if writer_quotes else "on")))
+        generation = reader.stats._cache_generation()
+        with DelayCommit(writer):
+            writer._lock_stats_recorders(writer.search_table)
+            assert not reader.stats._may_record(generation)
+        assert reader.stats._may_record(generation)
+    finally:
+        writer._execute(SQL("RESET quote_all_identifiers"))
+        other.conn.close()
