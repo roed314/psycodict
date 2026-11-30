@@ -530,6 +530,29 @@ class PostgresDatabase(PostgresBase):
                 % (self._identity + found)
             )
 
+    def _on_rollback(self, hook):
+        """
+        Call ``hook()`` if the transaction now open is rolled back, so that a
+        table object can withdraw state it cached from that transaction.
+
+        Only a DelayCommit leaves a transaction open across statements, so
+        outside one there is nothing to undo and the hook is dropped.  Hooks
+        are discarded when a DelayCommit commits.
+        """
+        if self._nocommit_stack:
+            self._rollback_hooks.append(hook)
+
+    def _rolled_back(self):
+        """
+        Run, newest first, the hooks registered since the last commit.
+        """
+        hooks, self._rollback_hooks = self._rollback_hooks, []
+        for hook in reversed(hooks):
+            hook()
+
+    def _committed(self):
+        self._rollback_hooks = []
+
     def reset_connection(self):
         """
         Replace the connection, and everything that was set up on it.
@@ -594,6 +617,7 @@ class PostgresDatabase(PostgresBase):
         self.schema = validate_schema_name(schema)
         self.server_side_counter = 0
         self._nocommit_stack = 0
+        self._rollback_hooks = []
         self._silenced = False
         self._objects = []
         # The connection overrides passed here take precedence over config for
@@ -1800,6 +1824,7 @@ SELECT table_name, row_estimate, total_bytes, index_bytes, toast_bytes,
             if not (ok and ok[0] in ["y", "Y"]):
                 return
         with DelayCommit(self, silence=True):
+            self._lock_stats_recorders(name)
             table.cleanup_from_reload()
             indexes = list(self._execute(
                 SQL("SELECT index_name FROM meta_indexes WHERE table_name = %s"),
@@ -2000,6 +2025,7 @@ SELECT table_name, row_estimate, total_bytes, index_bytes, toast_bytes,
                     physical_table_name(new_name, component, lifecycle)
                 )
         with DelayCommit(self, silence=True):
+            self._lock_stats_recorders(old_name)
             table = self[old_name]
             # first rename indexes and constraints
             icols = [Identifier(s) for s in ["index_name", "table_name"]]
