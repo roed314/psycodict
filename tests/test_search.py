@@ -515,6 +515,52 @@ def test_array_of_integer_types_psycopg_dumps_alike(table_factory):
         assert table.lucky({}, projection="n", raw="vec @> %s", raw_values=[value]) == 1
 
 
+def test_array_of_integer_types_the_cursor_dumps_alike(db, table_factory, monkeypatch):
+    # Cursors can carry dumpers the connection lacks (through a
+    # cursor_factory, say); this one sends FakeInteger as a bigint, like Int8.
+    import psycopg
+    from psycopg.adapt import Dumper
+    from psycopg.types.numeric import Int8
+
+    class FakeIntegerDumper(Dumper):
+        oid = psycopg.postgres.types["int8"].oid
+
+        def dump(self, obj):
+            return str(int(obj)).encode()
+
+    class BigCursor(psycopg.Cursor):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.adapters.register_dumper(FakeInteger, FakeIntegerDumper)
+
+    table = table_factory(columns=[("n", "integer"), ("vec", "bigint[]")], label_col=None)
+    table.insert_many([{"n": 1, "vec": [1, 2]}])
+    monkeypatch.setattr(db.conn, "cursor_factory", BigCursor)
+    value = [Int8(1), FakeInteger(2)]
+    assert table.lucky({}, projection="n", raw="vec @> %s", raw_values=[value]) == 1
+
+
+def test_cursor_is_closed_when_an_array_cannot_be_made_homogeneous(db, monkeypatch):
+    import psycopg
+    from psycopg.sql import SQL
+
+    class Unconvertible(FakeInteger):
+        def __int__(self):
+            raise ValueError("no int for you")
+
+    cursors = []
+
+    class RecordingCursor(psycopg.Cursor):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            cursors.append(self)
+
+    monkeypatch.setattr(db.conn, "cursor_factory", RecordingCursor)
+    with pytest.raises(ValueError, match="no int for you"):
+        db._execute(SQL("SELECT %s"), [[Unconvertible(1), 2]])
+    assert cursors and all(cur.closed for cur in cursors)
+
+
 def test_array_containedin(filled_table):
     assert filled_table.search({"vec": {"$containedin": [0, 1, 2]}}, "n", limit=5) == [0, 1]
 

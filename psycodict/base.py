@@ -339,13 +339,16 @@ class PostgresBase():
             elif commit:
                 raise ValueError("buffered and commit are incompatible")
 
-        # psycopg refuses an array whose entries are integers of more than one
-        # type, which a caller assembling one from several sources (Sage
-        # integers from one, Python ints from another) produces easily.
-        values = homogenize_values(values, values_list, self.conn)
-
         try:
             cur = self._db._cursor(buffered=buffered)
+            # psycopg refuses an array mixing integer types it dumps unalike,
+            # which callers combining Sage integers and ints produce easily;
+            # the cursor's adapters, not the connection's, decide which agree.
+            try:
+                values = homogenize_values(values, values_list, cur)
+            except BaseException:
+                cur.close()
+                raise
 
             t = time.time()
             if values_list:
