@@ -1607,6 +1607,55 @@ def test_a_write_past_its_meta_update_does_not_deadlock_a_refresh(
     assert stats_valid_in_meta(cached_table) is True
 
 
+@pytest.mark.parametrize("pause_at", ["_generate_sorted_ids", "_swap_in_tmp"])
+def test_a_resort_and_a_refresh_on_another_connection_both_finish(
+    cached_table, other_handle, pause_at
+):
+    """
+    resort() reads and clones the live counts and stats well before its swap
+    takes the recorder lock; a refresh arriving in between, or while the swap
+    is waiting to start, must not deadlock with it.
+    """
+    resorter = twin(cached_table, other_handle)
+    assert resorter._out_of_order
+    original = getattr(resorter, pause_at)
+    reached, go = threading.Event(), threading.Event()
+
+    def pause(*args, **kwds):
+        reached.set()
+        go.wait(TIMEOUT)
+        return original(*args, **kwds)
+
+    setattr(resorter, pause_at, pause)
+    failures = []
+
+    def start(fn):
+        def body():
+            try:
+                fn()
+            except Exception as err:  # pragma: no cover - reported below
+                failures.append(err)
+        thread = threading.Thread(target=body)
+        thread.start()
+        return thread
+
+    resort_thread = start(resorter.resort)
+    refresh_thread = None
+    try:
+        assert reached.wait(TIMEOUT)
+        refresh_thread = start(cached_table.stats.refresh_stats)
+        refresh_thread.join(2)
+    finally:
+        go.set()
+        resort_thread.join(TIMEOUT)
+        if refresh_thread is not None:
+            refresh_thread.join(TIMEOUT)
+    assert not resort_thread.is_alive() and not refresh_thread.is_alive()
+    assert not failures, failures
+    live = other_handle[cached_table.search_table]
+    assert live.stats.count({"flag": True}) == live.stats._slow_count({"flag": True}, record=False)
+
+
 def test_a_restat_reload_keeps_the_imported_stat_families(db, table_factory, tmp_path):
     """
     A refresh of loaded cache files rebuilds the families the *file* lists,
