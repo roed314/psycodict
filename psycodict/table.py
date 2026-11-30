@@ -1203,9 +1203,10 @@ class PostgresTable(PostgresBase):
         the ``UPDATE`` takes a row lock on this table's ``meta_tables`` row
         that is held to the end of the transaction, so a writer and a refresh
         that overlap are ordered by it rather than racing (see
-        :meth:`PostgresStatsTable.refresh_stats`).  It also takes
-        :meth:`_lock_stats_recorders`, so that a reader cannot record a value
-        it computed earlier while this transaction is open.
+        :meth:`PostgresStatsTable.refresh_stats`).  Like every write of the
+        row it takes :meth:`_lock_stats_recorders` first, so that a reader
+        cannot record a value it computed earlier while this transaction is
+        open.
 
         INPUT:
 
@@ -1213,40 +1214,8 @@ class PostgresTable(PostgresBase):
           live data.
         """
         updater = SQL("UPDATE meta_tables SET stats_valid = %s WHERE name = %s")
-        with DelayCommit(self, silence=True):
-            self._lock_stats_recorders()
-            self._execute(updater, [valid, self.search_table], silent=True)
+        self._write_meta_row(self.search_table, updater, [valid, self.search_table], silent=True)
         self._stats_valid = valid
-
-    def _lock_stats_recorders(self):
-        """
-        Take the exclusive side of the advisory lock that a reader's cache
-        recording holds shared (see :meth:`PostgresStatsTable._may_record`),
-        until this transaction ends.
-
-        An advisory lock rather than a row lock on ``meta_tables`` because
-        ``SELECT ... FOR SHARE`` needs ``UPDATE`` privilege, and the webserver
-        role that records counts has only ``SELECT`` there.  Take it before
-        touching a counts or stats relation in the same transaction: a reader
-        holding the shared side may be waiting on that relation.
-        """
-        key, values = self._stats_recorder_key()
-        self._execute(
-            SQL("SELECT pg_advisory_xact_lock({0})").format(key), values, silent=True
-        )
-
-    def _stats_recorder_key(self):
-        """
-        The key of the lock in :meth:`_lock_stats_recorders`, as SQL and its
-        parameters.
-
-        Advisory locks are per database, not per schema, so the key names the
-        table by its schema-qualified name.
-        """
-        return (
-            SQL("hashtext('psycodict.stats'), hashtext(quote_ident(%s) || '.' || quote_ident(%s))"),
-            [self._db.schema, self.search_table],
-        )
 
     def _break_stats(self):
         """
@@ -1274,7 +1243,7 @@ class PostgresTable(PostgresBase):
         claiming a flag the database does not have.
         """
         updater = SQL("UPDATE meta_tables SET out_of_order = true WHERE name = %s")
-        self._execute(updater, [self.search_table], silent=True)
+        self._write_meta_row(self.search_table, updater, [self.search_table], silent=True)
         self._out_of_order = True
 
     def _forbid_row_level_resort(self, resort, method):
@@ -2126,7 +2095,7 @@ class PostgresTable(PostgresBase):
         """
         with DelayCommit(self, silence=True):
             updater = SQL("UPDATE meta_tables SET (id_ordered, out_of_order) = (%s, %s) WHERE name = %s")
-            self._execute(updater, [True, False, self.search_table])
+            self._write_meta_row(self.search_table, updater, [True, False, self.search_table])
             self._id_ordered = True
             self._out_of_order = False
             # Conservative rather than restoring: out_of_order only costs an
@@ -2339,7 +2308,7 @@ class PostgresTable(PostgresBase):
         self._analyze(tables, "_tmp")
         backup_number = self._next_backup_number()
         with DelayCommit(self, silence=True):
-            # Before the renames, for the lock order in _lock_stats_recorders.
+            # Before the renames, for the lock order (see _lock_stats_recorders).
             self._set_stats_valid(stats_valid)
             self._swap(tables, "", "_old" + str(backup_number))
             self._swap(tables, "_tmp", "")
@@ -2753,7 +2722,9 @@ class PostgresTable(PostgresBase):
                     # Loaded cache files are rebuilt too when restat was
                     # asked for: they may be an export of stale caches.
                     if restat:
-                        self.stats.refresh_stats(suffix=suffix)
+                        self.stats.refresh_stats(
+                            suffix=suffix, families_from=suffix if statsfile is not None else ""
+                        )
 
                 if self.stats.counts in tables:
                     # create index on counts table
@@ -2933,7 +2904,7 @@ class PostgresTable(PostgresBase):
             # true of caches that were invalid when they were backed up, so
             # the flag is cleared and a refresh is what earns it back.  Marked
             # here, with the renames, so the two commit together, and before
-            # them for the lock order in _lock_stats_recorders.
+            # them for the lock order (see _lock_stats_recorders).
             self._set_stats_valid(False)
             if self._id_ordered:
                 self._break_order()
@@ -3668,9 +3639,9 @@ class PostgresTable(PostgresBase):
         with DelayCommit(self, silence=True):
             sort_json = Json(sort) if sort else None
             self._id_ordered = id_ordered if sort else False
-            self._execute(SQL(
+            self._write_meta_row(self.search_table, SQL(
                 "UPDATE meta_tables SET (sort, id_ordered) = (%s, %s) WHERE name = %s"),
-                          [sort_json, self._id_ordered, self.search_table])
+                [sort_json, self._id_ordered, self.search_table])
             self._break_order() # set out_order = False
 
             if sort:
@@ -3694,7 +3665,7 @@ class PostgresTable(PostgresBase):
         if not (label_col is None or label_col in self.search_cols):
             raise ValueError("%s is not a search column" % label_col)
         modifier = SQL("UPDATE meta_tables SET label_col = %s WHERE name = %s")
-        self._execute(modifier, [label_col, self.search_table])
+        self._write_meta_row(self.search_table, modifier, [label_col, self.search_table])
         self._label_col = label_col
 
     def get_label(self):
@@ -3798,6 +3769,14 @@ class PostgresTable(PostgresBase):
                     % (self.search_table, name)
                 )
             with DelayCommit(self, silence=True):
+                # It deletes counts and stats rows, so it takes the lock first;
+                # touching the row also turns away a reader still holding a
+                # count of the column it computed before the drop.
+                self._write_meta_row(
+                    self.search_table,
+                    SQL("UPDATE meta_tables SET name = name WHERE name = %s"),
+                    [self.search_table],
+                )
                 self.column_description(name, drop=True)
                 if name in self.search_cols:
                     table = self.search_table
@@ -3843,7 +3822,7 @@ class PostgresTable(PostgresBase):
         Use this method to mark a table important or not important.
         """
         updater = SQL("UPDATE meta_tables SET important = %s WHERE name = %s")
-        self._execute(updater, [importance, self.search_table])
+        self._write_meta_row(self.search_table, updater, [importance, self.search_table])
 
 
 class StagedWriteContext():

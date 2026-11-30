@@ -410,12 +410,15 @@ hardening standalone use; the highlights:
   copy already said so is a transition skipped on stale information; the row
   lock that `UPDATE` takes is also what serializes a refresh against concurrent
   writers, a refresh now claiming the row before it rebuilds anything rather
-  than only restoring it at the end. A reader recording a count, distinct
-  count or statistic it computed on a miss records it only if the
-  `meta_tables` row's `xmin` is unchanged since before it computed, checked
-  under a shared per-table advisory lock that flag transitions take
-  exclusively, so a slow count cannot overwrite a refresh that committed while
-  it ran.
+  than only restoring it at the end. A value computed on a miss (by
+  `count`, `count_distinct`, `max`/`min`/`sum`, `random`, `add_stats` or
+  `add_numstats`) is recorded only if the `meta_tables` row's `xmin` is
+  unchanged since before it was computed, checked under READ COMMITTED and a
+  shared per-table advisory lock that every write of the row takes
+  exclusively first, so a slow count cannot overwrite a refresh that committed
+  while it ran, and writers and refreshes take their locks in one order.
+  When recording is skipped the call still answers from what it computed,
+  including `column_counts` and `numstats` for a family it had to build.
 - **Every replacement and bulk path makes its validity transition, in the
   transaction that does the work.** `update_from_file` (in place or not),
   `rewrite`, `reload`, `reload_all`, `reload_revert` and the staged swaps could
@@ -427,7 +430,8 @@ hardening standalone use; the highlights:
   are kept. A `metafile`'s own `stats_valid` can veto but not vouch: a false
   there keeps cache files loaded alongside it invalid, and an explicit
   `restat=True` now rebuilds loaded cache files rather than skipping the
-  refresh when both are present. `reload_revert` invalidates (a backup carries
+  refresh when both are present, replaying the statistics families the loaded
+  stats file lists. `reload_revert` invalidates (a backup carries
   no validity bit of its own) and also recounts the total, and nothing inherits
   the old live table's flag.
 - **`reload` returns what it prepared, and `reload_all` finalizes that.**
@@ -453,7 +457,9 @@ hardening standalone use; the highlights:
   duplicating the `{}` total row it maintains. They now use private physical
   lookups that ignore the flag. This is also the first thing ever to reach
   `_record_count_distinct`'s update statement, which named a column `stats`
-  that has always been called `stat`.
+  that has always been called `stat`; like the other recorders it now gives
+  up quietly where that update is not permitted (the webserver role may only
+  `INSERT`), so `count_distinct` still returns its answer.
 - **Bulk paths run `ANALYZE`.** A relation that has just been bulk loaded has
   no planner statistics until autovacuum reaches it, so queries against it are
   costed as though it were tiny. Replacement tables are analyzed while still
