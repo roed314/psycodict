@@ -445,19 +445,19 @@ class PostgresStatsTable(PostgresBase):
         holding the exclusive side is the writer, nothing else can commit
         meanwhile, and only the row check applies.
         """
-        schema = self._db.schema
+        key = self._stats_lock_key(self.search_table)
         cur = self._execute(
             SQL(
                 "SELECT CASE "
                 "WHEN EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
                 "AND pid = pg_backend_pid() AND mode = 'ExclusiveLock' AND granted "
                 "AND classid = hashtext('psycodict.stats')::oid "
-                "AND objid = hashtext(quote_ident(%s) || '.' || quote_ident(%s))::oid AND objsubid = 2) THEN true "
+                "AND objid = hashtext(%s)::oid AND objsubid = 2) THEN true "
                 "WHEN current_setting('transaction_isolation') <> 'read committed' THEN false "
-                "ELSE pg_try_advisory_xact_lock_shared(hashtext('psycodict.stats'), hashtext(quote_ident(%s) || '.' || quote_ident(%s))) "
+                "ELSE pg_try_advisory_xact_lock_shared(hashtext('psycodict.stats'), hashtext(%s)) "
                 "END"
             ),
-            [schema, self.search_table, schema, self.search_table],
+            [key, key],
         )
         if not cur.fetchone()[0]:
             return False

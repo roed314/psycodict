@@ -430,10 +430,21 @@ class PostgresBase():
         needs ``UPDATE``, and the webserver role has only ``SELECT`` there.
         """
         self._execute(
-            SQL("SELECT pg_advisory_xact_lock(hashtext('psycodict.stats'), hashtext(quote_ident(%s) || '.' || quote_ident(%s)))"),
-            [self._db.schema, search_table],
+            SQL("SELECT pg_advisory_xact_lock(hashtext('psycodict.stats'), hashtext(%s))"),
+            [self._stats_lock_key(search_table)],
             silent=True,
         )
+
+    def _stats_lock_key(self, search_table):
+        """
+        The text hashed into the second key of :meth:`_lock_stats_recorders`.
+
+        Advisory locks span schemas, so it names the schema too.  Built from
+        the raw names, length-prefixed, so every session derives the same key
+        whatever its settings (``quote_ident`` follows ``quote_all_identifiers``).
+        """
+        schema = self._db.schema
+        return "%d:%s%s" % (len(schema), schema, search_table)
 
     def _write_meta_row(self, search_table, statement, values, silent=None):
         """
