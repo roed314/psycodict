@@ -1435,3 +1435,72 @@ def test_recording_from_an_older_snapshot(
     served = cached_table.stats.quick_count(query)
     assert served in (None, truth)
     assert (served is not None) is recorded
+
+
+def _every_answer(table):
+    """
+    Each reader path that computes and records on a miss, called once.
+    """
+    flagged = {"flag": True}
+    formatter = {"flag": str}
+    query_formatter = {"flag": lambda v: "flag=%s" % v}
+    headers, data = table.stats._get_values_counts(
+        ["flag"], {}, False, formatter, query_formatter, "?")
+    label = table.random({"n": {"$lt": 50}})
+    return {
+        "column_counts": table.stats.column_counts("flag"),
+        "numstats": dict(table.stats.numstats("n", ["flag"])),
+        "values_counts": (sorted(headers), {k: dict(v) for k, v in data.items()}),
+        "total_avg": table.stats._get_total_avg(["flag"], {}, False, False),
+        "count": table.stats.count(flagged, record=True),
+        "count_distinct": table.stats.count_distinct("n", flagged, record=True),
+        "max": table.stats.max("n", flagged),
+        "min": table.stats.min("n", flagged),
+        "sum": table.stats.sum("n", flagged),
+        "random": table.lucky({"label": label}, "n") < 50,
+        "null_counts": table.stats.null_counts(),
+    }
+
+
+def _nothing_recorded(table):
+    from psycodict.encoding import Json
+
+    ccols, cvals = Json(["flag"]), Json([True])
+    stats = table.stats
+    assert stats._cached_count({"flag": True}) is None
+    assert stats._cached_count({"n": {"$lt": 50}}) is None
+    assert stats._cached_count_distinct(["n"], {"flag": True}) is None
+    for kind in ("max", "min", "sum"):
+        assert stats._cached_statistic("n", ccols, cvals, kind) == (False, None)
+    assert not stats._has_stats(Json(["flag"]), Json([]), Json([]), None)
+    assert not stats._has_numstats(Json(["n"]), Json(["flag"]), Json([]), None)
+
+
+@pytest.mark.parametrize("mode", ["writer open", "repeatable read"])
+def test_a_skipped_recording_does_not_change_the_answer(cached_table, other_handle, mode):
+    """
+    Whatever stops a reader recording -- a writer's transaction holding the
+    lock, or a snapshot the check cannot see past -- it still answers with
+    what it computed, exactly as a cache read would have given it.
+    """
+    reader = twin(cached_table, other_handle)
+    reader.stats.saving = True
+    if mode == "writer open":
+        with DelayCommit(cached_table):
+            cached_table._break_stats()
+            answers = _every_answer(reader)
+            _nothing_recorded(cached_table)
+    else:
+        reader._execute(SQL(
+            "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+        with DelayCommit(reader):
+            answers = _every_answer(reader)
+        _nothing_recorded(cached_table)
+
+    from psycodict.encoding import Json
+
+    # The same calls, now free to record, read back what they stored.
+    expected = _every_answer(cached_table)
+    assert cached_table.stats._has_stats(Json(["flag"]), Json([]), Json([]), None)
+    assert answers == expected
+    assert answers["column_counts"] == {True: NFLAGGED, False: 200 - NFLAGGED}

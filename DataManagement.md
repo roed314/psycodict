@@ -166,10 +166,11 @@ recording hold the shared side of a per-table advisory lock, so no write
 commits between them; a reader that finds the lock taken skips recording
 rather than waiting.  Re-reading the row only sees a later commit under READ
 COMMITTED, so the recording transaction is started at that level, and inside
-a caller's transaction at any other level nothing is recorded (the computed
-answer is still returned).  A builder that skips recording leaves its family
-missing, so `column_counts` or `numstats` called from such a transaction can
-come back empty.
+a caller's transaction at any other level nothing is recorded.  Skipping a
+recording never changes an answer: the scalar paths return what they
+computed, and `column_counts`, `numstats`, `_get_values_counts` and
+`_get_total_avg` answer from the family the builder computed, in the form a
+cache read would have returned it.
 
 The lock order is: that advisory lock (exclusive) before any lock on the
 table's `meta_tables` row or its counts and stats relations, in every

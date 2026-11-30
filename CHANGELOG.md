@@ -413,6 +413,8 @@ hardening standalone use; the highlights:
   shared per-table advisory lock that every write of the row takes
   exclusively first, so a slow count cannot overwrite a refresh that committed
   while it ran, and writers and refreshes take their locks in one order.
+  When recording is skipped the call still answers from what it computed,
+  including `column_counts` and `numstats` for a family it had to build.
 - **Every replacement and bulk path makes its validity transition, in the
   transaction that does the work.** `update_from_file` (in place or not),
   `rewrite`, `reload`, `reload_all`, `reload_revert` and the staged swaps could
