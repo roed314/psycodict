@@ -156,15 +156,28 @@ write went first and its rows are in the caches the refresh commits, or the
 refresh went first and the write's invalidation lands after it, leaving the
 table invalid.
 
-A count or statistic computed on a cache miss is recorded in a later
-transaction than the one that computed it, so recording checks that no write
-has committed in between: the value is stored only if the `meta_tables` row's
-`xmin` is the one read before computing (every write updates that row, and a
-committed `UPDATE` always changes `xmin`, even when an invalidation and a
-refresh leave the flag where it was).  The check and the recording hold the
-shared side of a per-table advisory lock that every flag transition takes
-exclusively, so no write commits between them; a reader that finds the lock
-taken skips recording rather than waiting.
+A value computed on a cache miss -- by `count`, `count_distinct`, `max`,
+`min`, `sum`, `random`, or a whole family by `add_stats` / `add_numstats` --
+is recorded only if no write has committed since the computation started: the
+`meta_tables` row's `xmin` must be the one read before computing (every write
+updates that row, and a committed `UPDATE` always changes `xmin`, even when an
+invalidation and a refresh leave the flag where it was).  The check and the
+recording hold the shared side of a per-table advisory lock, so no write
+commits between them; a reader that finds the lock taken skips recording
+rather than waiting.  Re-reading the row only sees a later commit under READ
+COMMITTED, so the recording transaction is started at that level, and inside
+a caller's transaction at any other level nothing is recorded (the computed
+answer is still returned).  A builder that skips recording leaves its family
+missing, so `column_counts` or `numstats` called from such a transaction can
+come back empty.
+
+The lock order is: that advisory lock (exclusive) before any lock on the
+table's `meta_tables` row or its counts and stats relations, in every
+transaction that writes them.  Every helper that writes the row
+(`_set_stats_valid`, `_break_order`, `_set_ordered`, `_update_total`,
+`_set_total`, `set_sort`, `set_label`, `set_importance`, `reload_meta`,
+`revert_meta`) takes it first, as do the swaps, `drop_column`, `drop_table`
+and `rename_table`, so the order holds however a write path combines them.
 
 ### Which operations set it, and to what
 

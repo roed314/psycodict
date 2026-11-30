@@ -1658,6 +1658,7 @@ class PostgresSearchTable(PostgresTable):
             # See if we know how many results there are
             cnt = self.stats.quick_count(query)
             if cnt is None:
+                generation = self.stats._cache_generation(query) if self.stats.saving else None
                 # We need the list of results
                 # (in order to get a uniform sample),
                 # and get the count as a side effect
@@ -1672,7 +1673,7 @@ class PostgresSearchTable(PostgresTable):
                 # is enabled -- matching count()/count_distinct(), which never
                 # write to the cache tables while ``saving`` is False.
                 if self.stats.saving:
-                    self.stats._record_count(query, len(L))
+                    self.stats._record_count(query, len(L), generation=generation)
                 if len(L) == 0:
                     return None
                 res = random.choice(L)

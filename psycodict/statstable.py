@@ -16,8 +16,10 @@ import logging
 import math
 import time
 from collections import defaultdict
+from contextlib import contextmanager
 
 from psycopg import DatabaseError
+from psycopg.pq import TransactionStatus
 from psycopg.sql import SQL, Identifier, Literal
 
 from .base import PostgresBase
@@ -401,20 +403,53 @@ class PostgresStatsTable(PostgresBase):
         """
         Whether a value computed under ``generation`` may be recorded now.
 
-        Must run in the transaction that records it: it holds the shared side
-        of :meth:`PostgresTable._lock_stats_recorders` until that transaction
-        ends, so no write can commit between this check and the recording.
-        Does not wait: if a writer holds the lock, its commit will move the
-        row anyway, and the value is not recorded.
+        Must run inside :meth:`_recording_transaction`, which records it: this
+        takes the shared side of :meth:`PostgresBase._lock_stats_recorders`,
+        held until that transaction ends, so no write can commit between this
+        check and the recording.  It does not wait: if a writer holds the
+        lock, its commit will move the row anyway, so the value is dropped.
+
+        The row is re-read after the lock, which only sees a later commit
+        under READ COMMITTED; at any other isolation level the transaction's
+        snapshot may predate the write, so nothing is recorded.  A session
+        holding the exclusive side is the writer, nothing else can commit
+        meanwhile, and only the row check applies.
         """
         cur = self._execute(
-            SQL("SELECT pg_try_advisory_xact_lock_shared(hashtext('psycodict.stats'), hashtext(%s))"),
-            [self.search_table],
+            SQL(
+                "SELECT CASE "
+                "WHEN EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
+                "AND pid = pg_backend_pid() AND mode = 'ExclusiveLock' AND granted "
+                "AND classid = hashtext('psycodict.stats')::oid "
+                "AND objid = hashtext(%s)::oid AND objsubid = 2) THEN true "
+                "WHEN current_setting('transaction_isolation') <> 'read committed' THEN false "
+                "ELSE pg_try_advisory_xact_lock_shared(hashtext('psycodict.stats'), hashtext(%s)) "
+                "END"
+            ),
+            [self.search_table, self.search_table],
         )
         if not cur.fetchone()[0]:
             return False
-        # A new statement, so a new snapshot: one taken after the lock.
         return self._cache_generation() == generation
+
+    @contextmanager
+    def _recording_transaction(self):
+        """
+        The transaction in which a computed value is checked by
+        :meth:`_may_record` and recorded.
+
+        A transaction this starts is started READ COMMITTED, whatever the
+        session default, since that is what the check needs; inside a
+        caller's transaction the caller's isolation level stands.
+        """
+        fresh = (
+            self._db._nocommit_stack == 0
+            and self.conn.info.transaction_status == TransactionStatus.IDLE
+        )
+        with DelayCommit(self, silence=True):
+            if fresh:
+                self._execute(SQL("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
+            yield
 
     def _live_total(self):
         """
@@ -590,14 +625,15 @@ class PostgresStatsTable(PostgresBase):
         which likewise writes meta_tables unconditionally.
         """
         total = max(0, total)
-        if not suffix:
-            self.total = total
-            updater = SQL("UPDATE meta_tables SET total = %s WHERE name = %s")
-            self._execute(updater, [total, self.search_table], silent=True)
-        if self.saving:
-            # extra=False: the empty-query total is maintained by the library,
-            # so it should not be reported by extra_counts.
-            self._record_count({}, total, suffix=suffix, extra=False)
+        with DelayCommit(self, silence=True):
+            if not suffix:
+                self.total = total
+                updater = SQL("UPDATE meta_tables SET total = %s WHERE name = %s")
+                self._write_meta_row(self.search_table, updater, [total, self.search_table], silent=True)
+            if self.saving:
+                # extra=False: the empty-query total is maintained by the library,
+                # so it should not be reported by extra_counts.
+                self._record_count({}, total, suffix=suffix, extra=False)
 
     def _update_total(self, delta):
         """
@@ -614,11 +650,12 @@ class PostgresStatsTable(PostgresBase):
             "UPDATE meta_tables SET total = GREATEST(total + %s, 0) "
             "WHERE name = %s RETURNING total"
         )
-        cur = self._execute(updater, [delta, self.search_table], silent=True)
-        row = cur.fetchone()
-        self.total = max(0, self.total + delta) if row is None else row[0]
-        if self.saving:
-            self._record_count({}, self.total, extra=False)
+        with DelayCommit(self, silence=True):
+            cur = self._write_meta_row(self.search_table, updater, [delta, self.search_table], silent=True)
+            row = cur.fetchone()
+            self.total = max(0, self.total + delta) if row is None else row[0]
+            if self.saving:
+                self._record_count({}, self.total, extra=False)
 
     def _slow_count(self, query, split_list=False, record=True, suffix="", extra=True):
         """
@@ -670,10 +707,20 @@ class PostgresStatsTable(PostgresBase):
           since.  ``None`` records unconditionally.
         """
         if generation is not None:
-            with DelayCommit(self, silence=True):
+            with self._recording_transaction():
                 if self._may_record(generation):
-                    self._record_count(query, count, split_list, suffix, extra)
+                    self._store_count(query, count, split_list, suffix, extra)
             return
+        with DelayCommit(self, silence=True):
+            if not query and not suffix:
+                # The empty query's row is mirrored in meta_tables.
+                self._lock_stats_recorders(self.search_table)
+            self._store_count(query, count, split_list, suffix, extra)
+
+    def _store_count(self, query, count, split_list, suffix, extra):
+        """
+        The write :meth:`_record_count` makes, once it has decided to.
+        """
         # We only want to record 0 counts for value [NULL], since other cases can break stats
         nullrec = (list(query.values()) == [None])
         cols, vals = self._split_dict(query)
@@ -709,7 +756,7 @@ class PostgresStatsTable(PostgresBase):
             updater = SQL("UPDATE meta_tables SET total = %s WHERE name = %s")
             # This should never be called from the webserver, since we only record
             # counts for {} when data is updated.
-            self._execute(updater, [count, self.search_table])
+            self._write_meta_row(self.search_table, updater, [count, self.search_table])
 
     def count(self, query={}, groupby=None, record=False):
         """
@@ -848,10 +895,16 @@ class PostgresStatsTable(PostgresBase):
         - ``generation`` -- as in :meth:`_record_count`
         """
         if generation is not None:
-            with DelayCommit(self, silence=True):
+            with self._recording_transaction():
                 if self._may_record(generation):
-                    self._record_count_distinct(cols, query, count, suffix)
+                    self._store_count_distinct(cols, query, count, suffix)
             return
+        self._store_count_distinct(cols, query, count, suffix)
+
+    def _store_count_distinct(self, cols, query, count, suffix):
+        """
+        The write :meth:`_record_count_distinct` makes, once it has decided to.
+        """
         ccols, cvals = self._split_dict(query)
         data = [count, Json(cols), "distinct", ccols, cvals]
         # The physical lookup, for the reason given in ``_record_count``.
@@ -868,7 +921,7 @@ class PostgresStatsTable(PostgresBase):
             # for example, if we're running as the lmfdb user
             self._execute(updater.format(Identifier(self.stats + suffix)), data)
         except DatabaseError:
-            raise
+            pass
 
     def count_distinct(self, col, query={}, record=False):
         """
@@ -1093,10 +1146,16 @@ class PostgresStatsTable(PostgresBase):
         - ``generation`` -- as in :meth:`_record_count`
         """
         if generation is not None:
-            with DelayCommit(self, silence=True):
+            with self._recording_transaction():
                 if self._may_record(generation):
-                    self._record_statistic(col, ccols, cvals, m, kind)
+                    self._store_statistic(col, ccols, cvals, m, kind)
             return
+        self._store_statistic(col, ccols, cvals, m, kind)
+
+    def _store_statistic(self, col, ccols, cvals, m, kind):
+        """
+        The write :meth:`_record_statistic` makes, once it has decided to.
+        """
         try:
             # Replace the row under this key if there is one.  ``max`` and
             # friends only get here when the gated lookup missed, which
@@ -1524,7 +1583,8 @@ class PostgresStatsTable(PostgresBase):
             self._logger.info("Numstats already exist")
             return
         now = time.time()
-        with DelayCommit(self, silence=True):
+        with self._recording_transaction():
+            generation = self._cache_generation(suffix=suffix)
             counts_to_add = []
             stats_to_add = []
             total = 0
@@ -1564,6 +1624,9 @@ class PostgresStatsTable(PostgresBase):
             # so instead we delete the rows being replaced first.  The ntotal
             # row cannot collide: it is inserted with the same key that
             # _has_numstats checked above, so we would have returned already.
+            if generation is not None and not self._may_record(generation):
+                self._logger.info("Not recording numstats computed before a later write")
+                return
             self._delete_superseded_stats(
                 jcol,
                 ["avg", "min", "max"],
@@ -1863,7 +1926,8 @@ class PostgresStatsTable(PostgresBase):
             avg = 0
             mn = None
             mx = None
-        with DelayCommit(self, silence=True):
+        with self._recording_transaction():
+            generation = self._cache_generation(suffix=suffix)
             cur = self._compute_stats(cols, where, values, constraint, threshold, split_list, suffix)
             for countvec in cur:
                 seen_one = True
@@ -1919,6 +1983,9 @@ class PostgresStatsTable(PostgresBase):
             # fresh rows alongside them would create duplicates, which make
             # quick_count nondeterministic and show up as repeated headers in
             # displayed statistics (LMFDB issue #4103), so delete them first.
+            if generation is not None and not self._may_record(generation):
+                self._logger.info("Not recording statistics computed before a later write")
+                return False
             self._delete_superseded_stats(jcols, [s[1] for s in stats], ccols, [cvals], threshold, suffix=suffix)
             inserter = SQL("INSERT INTO {0} (cols, stat, value, constraint_cols, constraint_values, threshold) VALUES %s")
             self._execute(
