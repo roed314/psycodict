@@ -421,6 +421,7 @@ class PostgresBase():
                     raise
             else:
                 self.conn.rollback()
+                self._db._rolled_back()
                 raise
         else:
             if commit or (commit is None and self._db._nocommit_stack == 0):

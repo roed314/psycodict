@@ -1915,6 +1915,21 @@ class PostgresTable(PostgresBase):
         finally:
             self._log_db_change("insert_many", aborted=aborted, logid=logid, nrows=len(search_data))
 
+    @staticmethod
+    def _require_id_orderable(sort):
+        """
+        Raise a ValueError if ascending ``id`` cannot follow ``sort``.
+
+        A rebuild hands out ascending ids in sort order, so a descending
+        ``id`` term would be contradicted by the very ids it assigns.
+        """
+        for term in sort or []:
+            if not isinstance(term, str) and term[0] == "id" and term[1] == -1:
+                raise ValueError(
+                    "Sort %s has a descending id term, which ascending ids cannot "
+                    "follow; it cannot be id_ordered" % (sort,)
+                )
+
     def _generate_sorted_ids(self, suffix="", sort=None):
         """
         Rebuild ``{search}{suffix}`` so that ascending ``id`` follows the
@@ -1954,6 +1969,7 @@ class PostgresTable(PostgresBase):
             raise ValueError(
                 "Cannot resort %s: it has no configured sort" % (self.search_table,)
             )
+        self._require_id_orderable(sort)
         order = self._sort_str(sort)
         cols, _, has_id = self._column_types(target)
         if not has_id:
@@ -2063,6 +2079,13 @@ class PostgresTable(PostgresBase):
         ``True`` if the table was rebuilt, ``False`` if it was already ordered
         and ``force`` was not set.
         """
+        # The stored flags, since a rolled-back transaction can leave the
+        # cached ones claiming an order the table does not have.
+        self._id_ordered, self._out_of_order = self._execute(
+            SQL("SELECT id_ordered, out_of_order FROM meta_tables WHERE name = %s"),
+            [self.search_table],
+            silent=True,
+        ).fetchone()
         if not self._id_ordered:
             raise ValueError(
                 "%s is not id_ordered; call set_sort() to give it a sort before "
@@ -2106,6 +2129,9 @@ class PostgresTable(PostgresBase):
             self._execute(updater, [True, False, self.search_table])
             self._id_ordered = True
             self._out_of_order = False
+            # Conservative rather than restoring: out_of_order only costs an
+            # explicit ORDER BY, and resort() rereads the stored flags.
+            self._db._on_rollback(partial(setattr, self, "_out_of_order", True))
 
     def _write_header_lines(self, F, cols, sep="|", include_id=True):
         """
@@ -2690,6 +2716,8 @@ class PostgresTable(PostgresBase):
                             "ascending id to follow.  Give the metafile a sort, "
                             "or let it record out_of_order = true." % (metafile,)
                         )
+                    if meta_ordered:
+                        self._require_id_orderable(resort_sort)
                     resort = bool(resort) and meta_ordered and not meta_out_of_order
                 elif resort and not self._id_ordered:
                     # this table doesn't need to be sorted
@@ -2829,7 +2857,22 @@ class PostgresTable(PostgresBase):
             [self.search_table],
         ).fetchone()
         table = self._db._search_table_class_(self._db, *tabledata)
+        previous = self._db.tables.get(self.search_table)
         self._db.tables[self.search_table] = table
+        if previous is not None:
+            self._db._on_rollback(
+                partial(self._unregister_replacement, previous, table)
+            )
+
+    def _unregister_replacement(self, previous, replacement):
+        """
+        Undo, after a rollback, ``reload_final_swap``'s registration of an
+        object describing the swapped-in table: the old relations are back, so
+        the object registered before describes them.  ``replacement`` may
+        still be held by a caller, so its ordering claim is withdrawn too.
+        """
+        self._db.tables[self.search_table] = previous
+        replacement._out_of_order = True
 
     def drop_tmp(self):
         """
@@ -2977,6 +3020,7 @@ class PostgresTable(PostgresBase):
         "drop_pkeys",
         "restore_pkeys",
         "set_sort",
+        "resort",
         "set_label",
         "set_importance",
         "reload",
@@ -3614,7 +3658,12 @@ class PostgresTable(PostgresBase):
           If ``sort`` is ``None``, then ``id_ordered`` will be set to ``False``.
         - ``resort`` -- whether to resort the table ids when changing the sort to a non None value
           and if id_ordered=True
+
+        A descending ``id`` term is refused with ``id_ordered``, since ascending
+        ids cannot follow it.
         """
+        if sort and id_ordered:
+            self._require_id_orderable(sort)
         self._set_sort(sort)
         with DelayCommit(self, silence=True):
             sort_json = Json(sort) if sort else None

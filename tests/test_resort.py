@@ -625,3 +625,69 @@ def test_reload_without_renumbering_trusts_complete_cache_files(db, saving_pair,
     table = db[saving_pair.search_table]
     assert table._stats_valid is True
     assert table.count(query) == 1
+
+
+# ---------------------------------------------------------------------------
+# the cached ordering claim does not outlive a rolled-back transaction
+# ---------------------------------------------------------------------------
+
+def _two_out_of_order(table_factory):
+    table = table_factory(columns=[("n", "integer"), ("label", "text")], sort=["n"])
+    table.insert_many([{"n": 2, "label": "b"}, {"n": 1, "label": "a"}])
+    return table
+
+
+def test_a_rolled_back_resort_is_not_cached_as_ordered(db, table_factory):
+    from psycodict.utils import DelayCommit
+
+    table = _two_out_of_order(table_factory)
+    name = table.search_table
+    with pytest.raises(RuntimeError):
+        with DelayCommit(table):
+            assert table.resort() is True
+            raise RuntimeError
+    assert _stored_order_flags(table) == (True, True)
+    for handle in [table, db[name]]:
+        assert [rec["n"] for rec in handle.search({}, ["n"])] == [1, 2]
+    assert db[name].resort() is True
+    assert [rec["n"] for rec in db[name].search({}, ["n"], sort=[["id", 1]])] == [1, 2]
+
+
+def test_resort_reads_the_stored_flags_not_the_cached_ones(table_factory):
+    table = _two_out_of_order(table_factory)
+    table._out_of_order = False  # as a rollback elsewhere could leave it
+    assert table.resort() is True
+    assert _stored_order_flags(table) == (True, False)
+
+
+# ---------------------------------------------------------------------------
+# a descending id term cannot be followed by ascending ids
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("sort", [[("n", 1), ("id", -1)], [("id", -1)], [["id", -1]]])
+def test_set_sort_refuses_a_descending_id_when_id_ordered(table_factory, sort):
+    table = table_factory(columns=[("n", "integer"), ("label", "text")], sort=["n"])
+    table.insert_many([{"n": 0, "label": c} for c in "abc"])
+    before = _stored_order_flags(table)
+    with pytest.raises(ValueError, match="descending"):
+        table.set_sort(sort)
+    assert table._sort_orig == ["n"]
+    assert _stored_order_flags(table) == before
+
+
+def test_a_descending_id_is_allowed_without_id_ordering(table_factory):
+    table = table_factory(columns=[("n", "integer"), ("label", "text")], sort=["n"])
+    table.insert_many([{"n": 0, "label": c} for c in "abc"])
+    table.set_sort([("n", 1), ("id", -1)], id_ordered=False)
+    assert [rec["label"] for rec in table.search({}, ["label"])] == ["c", "b", "a"]
+
+
+def test_a_metafile_may_not_claim_order_by_descending_id(db, two_col_table, tmp_path):
+    path = str(tmp_path / "d.txt")
+    two_col_table.copy_to(path, include_id=False)
+    metafile = _metafile_with_sort(two_col_table, tmp_path, '[["id", -1]]')
+    for resort in [True, False]:
+        with pytest.raises(ValueError, match="descending"):
+            two_col_table.reload(path, metafile=metafile, resort=resort)
+        assert db[two_col_table.search_table]._sort_orig == ["n"]
+        assert _leftover_relations(two_col_table) == []
