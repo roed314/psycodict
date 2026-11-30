@@ -29,7 +29,7 @@ from psycopg import (
 )
 from psycopg.sql import SQL, Identifier, Placeholder, Literal, Composable
 
-from .encoding import Json
+from .encoding import Json, homogenize_values
 from .utils import reraise, DelayCommit, QueryLogFilter
 from .validation import (
     InvalidDefinitionError,
@@ -341,6 +341,14 @@ class PostgresBase():
 
         try:
             cur = self._db._cursor(buffered=buffered)
+            # psycopg refuses an array mixing integer types it dumps unalike,
+            # which callers combining Sage integers and ints produce easily;
+            # the cursor's adapters, not the connection's, decide which agree.
+            try:
+                values = homogenize_values(values, values_list, cur)
+            except BaseException:
+                cur.close()
+                raise
 
             t = time.time()
             if values_list:

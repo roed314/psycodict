@@ -13,7 +13,7 @@ from decimal import Decimal
 
 import pytest
 
-from conftest import sample_row
+from conftest import FakeInteger, sample_row
 
 
 @pytest.fixture
@@ -474,6 +474,91 @@ def test_array_contains(filled_table):
     assert filled_table.search({"vec": {"$contains": [5, 6]}}, "n", limit=5) == [5]
     # a scalar is wrapped in a singleton array; 5 appears in vec for n = 4 and n = 5
     assert filled_table.count({"vec": {"$contains": 5}}) == 2
+
+
+def test_array_of_several_integer_types(filled_table):
+    # psycopg dumps an array with one dumper for the whole of it, and refuses
+    # a list whose entries are integers of different types.  A caller building
+    # a query array out of a computed value and a literal or two produces such
+    # a list without noticing, so psycodict makes it homogeneous first.
+    assert filled_table.search({"vec": [FakeInteger(5), 6, 0]}, "n", limit=5) == [5]
+    assert filled_table.search({"mat": [FakeInteger(3), 9]}, "n", limit=5) == [3]
+    assert filled_table.count({"vec": [FakeInteger(5), 6, 1]}) == 0
+    # and through the array operators, which build their arrays the same way
+    assert filled_table.search({"vec": {"$contains": [FakeInteger(5), 6]}}, "n", limit=5) == [5]
+    assert filled_table.search(
+        {"vec": {"$in": [[FakeInteger(5), 6, 0], [7, 8, 2]]}}, "n", limit=5
+    ) == [5, 7]
+
+
+def test_array_of_several_integer_types_when_nested(table_factory):
+    # Nesting makes no difference: a two dimensional array is one array to
+    # Postgres, so its entries must agree throughout, not row by row.
+    table = table_factory(columns=[("n", "integer"), ("grid", "integer[]")], label_col=None)
+    table.insert_many([{"n": i, "grid": [[i, i + 1], [i + 2, i + 3]]} for i in range(5)])
+    assert table.search({"grid": [[3, 4], [5, 6]]}, "n", limit=5) == [3]
+    assert table.search({"grid": [[FakeInteger(3), 4], [5, 6]]}, "n", limit=5) == [3]
+    assert table.search({"grid": [[3, 4], [FakeInteger(5), 6]]}, "n", limit=5) == [3]
+
+
+def test_array_of_integer_types_psycopg_dumps_alike(table_factory):
+    # numpy's int64 and uint32 and psycopg's Int8 all dump as bigint, so
+    # psycopg sends these arrays as a bigint[] as they stand, which the
+    # operator needs.  Int8 comes first because psycopg dumps every entry with
+    # the dumper of the type it meets last, and Int8's can reject a numpy int.
+    np = pytest.importorskip("numpy")
+    from psycopg.types.numeric import Int8
+
+    table = table_factory(columns=[("n", "integer"), ("vec", "bigint[]")], label_col=None)
+    table.insert_many([{"n": 1, "vec": [1, 2]}])
+    for value in ([Int8(1), np.int64(2)], [np.int64(1), np.uint32(2)]):
+        assert table.lucky({}, projection="n", raw="vec @> %s", raw_values=[value]) == 1
+
+
+def test_array_of_integer_types_the_cursor_dumps_alike(db, table_factory, monkeypatch):
+    # Cursors can carry dumpers the connection lacks (through a
+    # cursor_factory, say); this one sends FakeInteger as a bigint, like Int8.
+    import psycopg
+    from psycopg.adapt import Dumper
+    from psycopg.types.numeric import Int8
+
+    class FakeIntegerDumper(Dumper):
+        oid = psycopg.postgres.types["int8"].oid
+
+        def dump(self, obj):
+            return str(int(obj)).encode()
+
+    class BigCursor(psycopg.Cursor):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.adapters.register_dumper(FakeInteger, FakeIntegerDumper)
+
+    table = table_factory(columns=[("n", "integer"), ("vec", "bigint[]")], label_col=None)
+    table.insert_many([{"n": 1, "vec": [1, 2]}])
+    monkeypatch.setattr(db.conn, "cursor_factory", BigCursor)
+    value = [Int8(1), FakeInteger(2)]
+    assert table.lucky({}, projection="n", raw="vec @> %s", raw_values=[value]) == 1
+
+
+def test_cursor_is_closed_when_an_array_cannot_be_made_homogeneous(db, monkeypatch):
+    import psycopg
+    from psycopg.sql import SQL
+
+    class Unconvertible(FakeInteger):
+        def __int__(self):
+            raise ValueError("no int for you")
+
+    cursors = []
+
+    class RecordingCursor(psycopg.Cursor):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            cursors.append(self)
+
+    monkeypatch.setattr(db.conn, "cursor_factory", RecordingCursor)
+    with pytest.raises(ValueError, match="no int for you"):
+        db._execute(SQL("SELECT %s"), [[Unconvertible(1), 2]])
+    assert cursors and all(cur.closed for cur in cursors)
 
 
 def test_array_containedin(filled_table):
