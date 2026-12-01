@@ -1333,6 +1333,10 @@ class PostgresTable(PostgresBase):
         which edits rows on the live table instead).  All arguments other than
         ``func`` and ``query`` must be passed by keyword.
 
+        The rows are read and the file applied by id in one transaction that
+        holds psycodict's writer lock, so other writes through psycodict (a
+        ``resort()`` renumbering the ids, say) wait for the whole rewrite.
+
         INPUT:
 
         - ``func`` -- a function that takes a record (dictionary) as input and returns the modified record
@@ -1403,42 +1407,46 @@ class PostgresTable(PostgresBase):
             datafile = open(datafile, "w")
         start = time.time()
         count = 0
-        tot = self.count(query)
         try:
-            with datafile:
-                # write headers, including the export-format marker so this
-                # file reads the same way copy_to's do
-                datafile.write(export_format_line() + "\n")
-                datafile.write(sep.join(data_cols) + "\n")
-                datafile.write(
-                    sep.join(self.col_type.get(col) for col in data_cols)
-                    + "\n\n"
-                )
-
-                for rec in self.search(query, projection=projection, sort=[]):
-                    processed = func(rec)
+            # The file names rows by id, so it must be read and applied with
+            # no write in between: a resort committed meanwhile would renumber
+            # the ids and the file would update other rows.
+            with self._writing(silence=True):
+                tot = self.count(query)
+                with datafile:
+                    # write headers, including the export-format marker so this
+                    # file reads the same way copy_to's do
+                    datafile.write(export_format_line() + "\n")
+                    datafile.write(sep.join(data_cols) + "\n")
                     datafile.write(
-                        sep.join(
-                            tostr_func(processed.get(col), self.col_type[col])
-                            for col in data_cols
-                        )
-                        + "\n"
+                        sep.join(self.col_type.get(col) for col in data_cols)
+                        + "\n\n"
                     )
-                    count += 1
-                    if (count % progress_count) == 0:
-                        print(
-                            "%d of %d records (%.1f percent) dumped in %.3f secs"
-                            % (count, tot, 100.0 * count / tot, time.time() - start)
+
+                    for rec in self.search(query, projection=projection, sort=[]):
+                        processed = func(rec)
+                        datafile.write(
+                            sep.join(
+                                tostr_func(processed.get(col), self.col_type[col])
+                                for col in data_cols
+                            )
+                            + "\n"
                         )
-            print("All records dumped in %.3f secs" % (time.time() - start))
-            self.update_from_file(
-                datafile.name,
-                label_col="id",
-                resort=resort,
-                restat=restat,
-                logging=dict(operation="rewrite", query=query, projection=projection),
-                **kwds
-            )
+                        count += 1
+                        if (count % progress_count) == 0:
+                            print(
+                                "%d of %d records (%.1f percent) dumped in %.3f secs"
+                                % (count, tot, 100.0 * count / tot, time.time() - start)
+                            )
+                print("All records dumped in %.3f secs" % (time.time() - start))
+                self.update_from_file(
+                    datafile.name,
+                    label_col="id",
+                    resort=resort,
+                    restat=restat,
+                    logging=dict(operation="rewrite", query=query, projection=projection),
+                    **kwds
+                )
         finally:
             os.unlink(datafile.name)
 
@@ -2090,6 +2098,9 @@ class PostgresTable(PostgresBase):
                 # The stored sort and flags, since a rolled-back transaction
                 # can leave the cached ones describing an order the table does
                 # not have.
+                self._db._on_rollback(
+                    partial(self._restore_sort, self._sort_orig, self._id_ordered)
+                )
                 sort, self._id_ordered, self._out_of_order = self._execute(
                     SQL("SELECT sort, id_ordered, out_of_order FROM meta_tables WHERE name = %s"),
                     [self.search_table],

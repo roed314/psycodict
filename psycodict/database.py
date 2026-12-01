@@ -604,6 +604,8 @@ class PostgresDatabase(PostgresBase):
         for obj in self._objects:
             obj.conn = candidate
         self._apply_capabilities(capabilities)
+        # Whatever the old connection had not committed is gone with it.
+        self._rolled_back()
         try:
             for obj in tuple(self._objects):
                 obj._connection_reset()

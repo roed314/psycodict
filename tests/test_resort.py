@@ -781,3 +781,53 @@ def test_resort_follows_the_stored_sort_not_the_cached_one(db, table_factory):
     assert table.resort() is True
     assert table._sort_orig == ["n"]
     assert _defaults(table) == [1, 2, 3]
+
+
+# ---------------------------------------------------------------------------
+# a transaction lost with its connection, and a sort read by resort
+# ---------------------------------------------------------------------------
+
+def test_a_connection_reset_withdraws_the_order_it_lost(db, table_factory):
+    from psycodict.utils import DelayCommit
+
+    table = _two_out_of_order(table_factory)
+    name = table.search_table
+    with DelayCommit(table):
+        assert table.resort() is True
+        db.reset_connection()
+    assert _stored_order_flags(table) == (True, True)
+    assert _defaults(table) == _defaults(db[name]) == [1, 2]
+
+
+def test_a_reconnect_after_a_killed_backend_withdraws_the_order_it_lost(db, table_factory):
+    import psycopg
+    from conftest import _connection_kwargs
+    from psycodict.utils import DelayCommit
+
+    table = _two_out_of_order(table_factory)
+    name = table.search_table
+    with DelayCommit(table, final_commit=False):
+        assert table.resort() is True
+    pid = db.conn.info.backend_pid
+    with psycopg.connect(autocommit=True, **_connection_kwargs()) as killer:
+        killer.execute("SELECT pg_terminate_backend(%s)", [pid])
+    db[name].count()  # reconnects and retries, committing on the new connection
+    assert _stored_order_flags(table) == (True, True)
+    assert _defaults(table) == _defaults(db[name]) == [1, 2]
+    assert db._rollback_hooks == []
+
+
+def test_a_rolled_back_resort_does_not_leave_the_sort_it_read(db, table_factory, tmp_path):
+    from psycodict.utils import DelayCommit
+
+    table = table_factory(columns=[("n", "integer"), ("label", "text")], sort=["n"])
+    table.insert_many([{"n": 3, "label": "a"}, {"n": 1, "label": "c"}, {"n": 2, "label": "b"}])
+    name = table.search_table
+    metafile = _metafile_with_sort(table, tmp_path, '["label"]')
+    with pytest.raises(RuntimeError):
+        with DelayCommit(table):
+            table.reload_meta(metafile)
+            assert table.resort(force=True) is True
+            raise RuntimeError
+    assert table._sort_orig == db[name]._sort_orig == ["n"]
+    assert _defaults(db[name]) == [1, 2, 3]
