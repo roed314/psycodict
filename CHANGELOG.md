@@ -423,8 +423,10 @@ hardening standalone use; the highlights:
   touching the table, so writers and refreshes take their locks in one order.
   When recording is skipped, or fails for want of privileges, the call still
   answers from what it computed, and a failed recording never rolls back a
-  caller's transaction. An explicit `add_stats` or `add_numstats` is a write
-  and takes the lock before computing.
+  caller's transaction. An explicit `add_stats` or `add_numstats` is a write:
+  it takes the lock before reading anything, and raises rather than storing
+  from a REPEATABLE READ snapshot older than the last write. An empty family
+  is recorded as a total of 0.
 - **Every replacement and bulk path makes its validity transition, in the
   transaction that does the work.** `update_from_file` (in place or not),
   `rewrite`, `reload`, `reload_all`, `reload_revert` and the staged swaps could
@@ -508,13 +510,14 @@ hardening standalone use; the highlights:
   `ANALYZE` run, previous table kept as an `_oldN` backup. **The ids change.**
   A table already ordered reports nothing to do unless `force=True`.
   Writes through psycodict wait for a running resort rather than being lost
-  in its swap.
+  in its swap, and `rewrite()` reads and applies its rows in one locked
+  transaction, so a resort cannot renumber the ids in between.
   `reload_revert()` now marks an `id_ordered` table `out_of_order`, since the
   restored rows' order state is not kept with the backup. An id-ordered sort
   may end in an ascending `id` but not contain a descending one, which
   `set_sort`, `resort` and an ordered `metafile` now refuse. If an enclosing
-  transaction rolls back (including through a failed commit or an aborted
-  `staged()` block), table objects stop claiming the order it undid and get
+  transaction rolls back (including through a failed commit, an aborted
+  `staged()` block or a lost connection), table objects stop claiming the order it undid and get
   back their previous sort; `resort()` reads the sort and order flags from
   `meta_tables`, and is no longer available on a staged handle.
 - **Row-level writes no longer resort.** `resort=True` on `insert_many`,
