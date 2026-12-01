@@ -156,29 +156,36 @@ write went first and its rows are in the caches the refresh commits, or the
 refresh went first and the write's invalidation lands after it, leaving the
 table invalid.
 
-A value computed on a cache miss -- by `count`, `count_distinct`, `max`,
-`min`, `sum`, `random`, or a whole family by `add_stats` / `add_numstats` --
-is recorded only if no write has committed since the computation started: the
-`meta_tables` row's `xmin` must be the one read before computing (every write
-updates that row, and a committed `UPDATE` always changes `xmin`, even when an
-invalidation and a refresh leave the flag where it was).  The check and the
-recording hold the shared side of a per-table advisory lock, so no write
-commits between them; a reader that finds the lock taken skips recording
-rather than waiting.  Re-reading the row only sees a later commit under READ
-COMMITTED, so the recording transaction is started at that level, and inside
-a caller's transaction at any other level nothing is recorded.  Skipping a
-recording never changes an answer: the scalar paths return what they
-computed, and `column_counts`, `numstats`, `_get_values_counts` and
-`_get_total_avg` answer from the family the builder computed, in the form a
-cache read would have returned it.
+A value a reader computes on a cache miss -- by `count`, `count_distinct`,
+`max`, `min`, `sum`, `random`, or a whole family built for `column_counts`,
+`numstats` or `_get_values_counts` -- is recorded only if no write has
+committed since the computation started: the `meta_tables` row's `xmin` must
+be the one read before computing (every write updates that row, and a
+committed `UPDATE` always changes `xmin`, even when an invalidation and a
+refresh leave the flag where it was).  The check and the recording run in a
+transaction of the reader's own, started READ COMMITTED, holding the shared
+side of a per-table advisory lock, so no write commits between them; a reader
+that finds the lock taken skips recording rather than waiting.  Inside a
+caller's transaction a reader records nothing unless that transaction already
+holds the exclusive side (it is then the writer), and a recording that fails
+-- the webserver role may insert into the caches but not update them -- is
+dropped only in a transaction of the reader's own, and raised in a caller's.
+Skipping a recording never changes an answer: the scalar paths return what
+they computed, and the family readers answer from the families computed for
+the call alone, never merged with a read of the cache.  An explicit
+`add_stats` or `add_numstats` is a write: it takes the exclusive lock before
+computing.
 
-The lock order is: that advisory lock (exclusive) before any lock on the
-table's `meta_tables` row or its counts and stats relations, in every
-transaction that writes them.  Every helper that writes the row
-(`_set_stats_valid`, `_break_order`, `_set_ordered`, `_update_total`,
-`_set_total`, `set_sort`, `set_label`, `set_importance`, `reload_meta`,
-`revert_meta`) takes it first, as do the swaps, `drop_column`, `drop_table`
-and `rename_table`, so the order holds however a write path combines them.
+The lock order is: a transaction that changes a table takes the exclusive
+advisory lock before its first access to the live search table, its
+`meta_tables` row or its counts and stats relations.  The write paths
+(`update`, `upsert`, `insert_many`, `delete`, `copy_from`,
+`update_from_file` and so `rewrite`, `resort`, `set_sort`, `add_column`,
+`drop_column`, `reload`, `reload_final_swap`, `reload_revert`, the staged
+commits, `drop_table`, `rename_table`, `refresh_stats`, `add_stats`,
+`add_numstats`) take it as their first statement, and every helper that
+writes the `meta_tables` row also takes it (it is reentrant), so a write that
+has locked the table never waits for it afterwards.
 
 ### Which operations set it, and to what
 
