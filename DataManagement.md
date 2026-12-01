@@ -108,7 +108,139 @@ These mutate the live table directly.  They are convenient for small edits; for 
  * **`update(query, changes, resort=False, restat=True)`** — a plain SQL `UPDATE` of every row matching `query`; `changes` maps column names to constants.
  * **`delete(query, restat=True)`** — deletes every row matching `query` and decrements `total`.
 
-**Statistics invalidation.**  Any write that can change the data calls `_break_stats`, which sets `meta_tables.stats_valid = false` so that cached statistics are known to be stale.  If the table has `saving` on and you left `restat=True`, statistics are refreshed at the end of the call; otherwise they are simply marked invalid.  Inserting rows (and updating a sort-key column) also calls `_break_order`, setting `out_of_order = true` to record that the `id` order no longer matches `sort`; `delete` leaves the order flag alone.
+**Statistics invalidation.**  Any write that can change the data calls `_break_stats`, which sets `meta_tables.stats_valid = false` so that cached statistics are known to be stale.  If the table has `saving` on and you left `restat=True`, statistics are refreshed at the end of the call; otherwise they are simply marked invalid.
+
+Inserting rows (and updating a sort-key column) also calls `_break_order`, setting `out_of_order = true` to record that the `id` order no longer matches `sort`; `delete` leaves the order flag alone.
+
+### What `stats_valid` promises
+
+`stats_valid` is enforced rather than merely recorded: while it is false, a
+cached nonempty-query count, distinct count, minimum, maximum or sum reports a
+miss, and the method computes the answer instead of returning the stored one.
+The empty-query `total` is the exception, since it is maintained on every write
+and so stays exact.
+
+The promise is made by the database, not by the process making it.  Each of
+those lookups tests `meta_tables.stats_valid` **in the same `SELECT`** that
+reads the cached row, so a cached answer can only be served under a snapshot
+that says the cache is valid; a table object's `_stats_valid` attribute is
+advisory, and correctness never rests on it.  That is what makes the flag hold
+in a deployment running several webserver processes: one process's
+`restat=False` write stops every other process from serving the affected
+counts, without any of them being told.  For the same reason `count()` on an
+empty query answers from `meta_tables.total` rather than from the copy its
+table object was built with, which is a single-row metadata lookup and not a
+scan.
+
+`column_counts`, `numstats` and `null_counts` are the other exception, and a
+caveat worth knowing.  The line is what a cache miss costs: the counts above
+fall back to a single statement about the rows in question, while these fall
+back to rebuilding a whole statistics family, or to one full count per search
+column.  Making them miss while the table is invalid would rebuild on every
+call and never converge, since only `refresh_stats()` restores the flag, so
+they read what is recorded.  A value recorded before an unrefreshed write is
+therefore still reported by them; run `refresh_stats()` after a write you did
+not `restat`.
+
+The flag goes back to true only in `refresh_stats()`, inside the transaction
+that rebuilt the caches, so a refresh that fails part-way leaves the table
+marked invalid rather than claiming a cache it does not have; a rollback
+likewise leaves the stored flag false whatever the Python object was left
+saying.  Refreshing a `_tmp` copy does not validate the live table.
+
+A live `refresh_stats()` claims the table's `meta_tables` row at the start, by
+marking it invalid, and holds that row lock for the whole rebuild.  Every
+library write marks the same row, so a write that overlaps a refresh waits for
+it, and the result is one of the two orderings rather than a race: either the
+write went first and its rows are in the caches the refresh commits, or the
+refresh went first and the write's invalidation lands after it, leaving the
+table invalid.
+
+A value a reader computes on a cache miss -- by `count`, `count_distinct`,
+`max`, `min`, `sum`, `random`, or a whole family built for `column_counts`,
+`numstats` or `_get_values_counts` -- is recorded only if no write has
+committed since the computation started: the `meta_tables` row's `xmin` must
+be the one read before computing (every write updates that row, and a
+committed `UPDATE` always changes `xmin`, even when an invalidation and a
+refresh leave the flag where it was).  The check and the recording run in a
+transaction of the reader's own, started READ COMMITTED, holding the shared
+side of a per-table advisory lock, so no write commits between them; a reader
+that finds the lock taken skips recording rather than waiting.  Inside a
+caller's transaction a reader records nothing unless that transaction already
+holds the exclusive side (it is then the writer) and its snapshot is current
+(READ COMMITTED, or it has written the `meta_tables` row itself), and a
+recording that fails
+-- the webserver role may insert into the caches but not update them -- is
+dropped only in a transaction of the reader's own, and raised in a caller's.
+Skipping a recording never changes an answer: the scalar paths return what
+they computed, and the family readers answer from the families computed for
+the call alone, never merged with a read of the cache.  An explicit
+`add_stats` or `add_numstats` is a write: before reading anything it takes the
+exclusive lock and locks the `meta_tables` row, which every data write
+updates, so from a REPEATABLE READ snapshot older than the last write it
+raises a serialization failure instead of storing a stale family.  A family
+with no rows is recorded as a total of 0, so that it is known to be empty
+rather than missing.
+
+The lock order is: a transaction that changes a table takes the exclusive
+advisory lock before its first access to the live search table, its
+`meta_tables` row or its counts and stats relations.  The write paths
+(`update`, `upsert`, `insert_many`, `delete`, `copy_from`,
+`update_from_file` and so `rewrite`, `resort`, `set_sort`, `add_column`,
+`drop_column`, `reload`, `reload_final_swap`, `reload_revert`, the staged
+commits, `drop_table`, `rename_table`, `refresh_stats`, `add_stats`,
+`add_numstats`, `add_stats_auto`, `_clear_stats_counts`) take it as their
+first statement, and every helper that
+writes the `meta_tables` row also takes it (it is reentrant), so a write that
+has locked the table never waits for it afterwards.
+
+### Which operations set it, and to what
+
+Every write and swap makes its validity transition **in the same transaction as
+the data change or rename**, so the flag and the relations cannot come apart:
+
+| operation | leaves `stats_valid` |
+| --- | --- |
+| `insert_many`, `upsert`, `update`, `delete`, `copy_from`, in-place `update_from_file` | false, then true if `saving` and `restat` refreshed the caches |
+| non-inplace `update_from_file`, `rewrite` | true iff `saving` and `restat` (which is exactly when the rebuilt `_tmp` counts and stats are swapped in with the data) |
+| `reload`, `reload_all` | true iff `saving` and either `restat` (which rebuilds loaded cache files too), or both a `countsfile` and a `statsfile` were supplied and the `metafile`, if any, does not record `stats_valid` false |
+| staged commit, `staged_force_swap` | false — the staged counts and stats tables are empty, not refreshed |
+| `reload_revert` | false |
+| `refresh_stats()` on the live table | true |
+
+`reload_final_swap` and `_swap_in_tmp` take the intended state as a
+`stats_valid=` argument, defaulting to false.  Nothing inherits the old live
+table's flag, which was a fact about data that is no longer there.
+
+A deferred final swap (`reload` with `final_swap=False`, which is how
+`reload_all` runs every reload before any swap) must finalize what its reload
+prepared rather than working it out again afterwards: `reload` returns a
+`ReloadPlan` giving the exact list of base names whose `_tmp` copies belong at
+the live names, the `stats_valid` the swap should write, and whether the ids
+were resorted.  Pass those three to `reload_final_swap`.  The distinction is not
+academic — a saving table's `reload` prepares *both* cache companions whatever
+files it was given, refreshing them when one is missing, so a swap list
+reconstructed from the input filenames can name fewer relations than were
+prepared, stranding a refreshed companion under `_tmp` and leaving the old live
+one paired with new data.  `stats_valid` is true only when both companions are
+in the list actually being swapped and were either loaded for this search file
+or rebuilt from its `_tmp` data.
+
+Two consequences worth spelling out.  A `metafile` carries a `stats_valid`
+column, and it can only veto: the file records what was true of the table it
+was exported from, at export time, so a false there keeps cache files exported
+alongside it from being marked valid on load, but a true cannot vouch for
+relations this reload did not load or rebuild.  And `reload_revert` clears the
+flag because a backup carries no validity bit of its own — `meta_tables` has
+one row and it stayed with the live name — so a backup taken while the table was
+invalid could otherwise come back under a flag that had since been set true; it
+also recounts the total for the same reason.
+
+Bulk paths also run PostgreSQL's own `ANALYZE`, which is a different thing from
+psycodict's statistics: a freshly loaded relation has no planner statistics
+until autovacuum reaches it.  Replacement tables are analyzed while still named
+`_tmp`, before the swap, since the catalog entry follows the relation through
+the rename; `copy_from` analyzes the live table it loaded into.
 
 ### Resorting is disabled
 
