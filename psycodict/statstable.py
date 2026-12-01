@@ -436,21 +436,23 @@ class PostgresStatsTable(PostgresBase):
         row = cur.fetchone()
         return "" if row is None else row[0]
 
-    def _may_record(self, generation):
+    def _may_record(self, generation, own):
         """
-        Whether a value computed under ``generation`` may be recorded now.
+        Whether a value computed under ``generation`` may be recorded now, in
+        the :meth:`_recording_transaction` that yielded ``own``.
 
-        Must run inside :meth:`_recording_transaction`, which records it: this
-        takes the shared side of :meth:`PostgresBase._lock_stats_recorders`,
-        held until that transaction ends, so no write can commit between this
-        check and the recording.  It does not wait: if a writer holds the
-        lock, its commit will move the row anyway, so the value is dropped.
+        In a transaction of our own (started READ COMMITTED), this takes the
+        shared side of :meth:`PostgresBase._lock_stats_recorders` without
+        waiting, held until that transaction ends, so no write can commit
+        between this check and the recording; if a writer holds the lock, its
+        commit will move the row anyway and the value is dropped.  The row is
+        then re-read, in a statement whose snapshot follows the lock.
 
-        The row is re-read after the lock, which only sees a later commit
-        under READ COMMITTED; at any other isolation level the transaction's
-        snapshot may predate the write, so nothing is recorded.  A session
-        holding the exclusive side is the writer, nothing else can commit
-        meanwhile, and only the row check applies.
+        In a caller's transaction only a session already holding the exclusive
+        side records -- it is the writer, and nothing else can commit
+        meanwhile.  Any other caller is left alone: its snapshot may predate a
+        write, and a shared lock held to its commit would deadlock against
+        its own later write if another caller did the same.
         """
         key = self._stats_lock_key(self.search_table)
         cur = self._execute(
@@ -460,11 +462,11 @@ class PostgresStatsTable(PostgresBase):
                 "AND pid = pg_backend_pid() AND mode = 'ExclusiveLock' AND granted "
                 "AND classid = hashtext('psycodict.stats')::oid "
                 "AND objid = hashtext(%s)::oid AND objsubid = 2) THEN true "
-                "WHEN current_setting('transaction_isolation') <> 'read committed' THEN false "
+                "WHEN NOT %s THEN false "
                 "ELSE pg_try_advisory_xact_lock_shared(hashtext('psycodict.stats'), hashtext(%s)) "
                 "END"
             ),
-            [key, key],
+            [key, own, key],
         )
         if not cur.fetchone()[0]:
             return False
@@ -474,20 +476,49 @@ class PostgresStatsTable(PostgresBase):
     def _recording_transaction(self):
         """
         The transaction in which a computed value is checked by
-        :meth:`_may_record` and recorded.
+        :meth:`_may_record` and recorded; yields whether it is our own.
 
         A transaction this starts is started READ COMMITTED, whatever the
-        session default, since that is what the check needs; inside a
-        caller's transaction the caller's isolation level stands.
+        session default, since that is what the check needs.  Inside a
+        caller's transaction (a ``DelayCommit``, or one already open) the
+        caller's transaction is used as it is.
         """
-        fresh = (
+        own = (
             self._db._nocommit_stack == 0
             and self.conn.info.transaction_status == TransactionStatus.IDLE
         )
         with DelayCommit(self, silence=True):
-            if fresh:
+            if own:
                 self._execute(SQL("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
-            yield
+            yield own
+
+    def _store_optionally(self, own, store, *args):
+        """
+        Call ``store(*args)``, a recording the caller can do without; return
+        whether it was stored.
+
+        A failure (the webserver role may ``INSERT`` into the caches but not
+        ``UPDATE`` them) is dropped only in a transaction of our own: the
+        failed statement has rolled the whole connection back, and in a
+        caller's transaction that would be the caller's work, so there it is
+        raised.
+        """
+        try:
+            store(*args)
+        except DatabaseError:
+            if not own:
+                raise
+            self._logger.info("Could not record a computed statistic; not cached")
+            return False
+        return True
+
+    def _record_if_current(self, generation, store, *args):
+        """
+        ``store(*args)``, if :meth:`_may_record` allows it.
+        """
+        with self._recording_transaction() as own:
+            if self._may_record(generation, own):
+                self._store_optionally(own, store, *args)
 
     def _live_total(self):
         """
@@ -745,9 +776,7 @@ class PostgresStatsTable(PostgresBase):
           since.  ``None`` records unconditionally.
         """
         if generation is not None:
-            with self._recording_transaction():
-                if self._may_record(generation):
-                    self._store_count(query, count, split_list, suffix, extra)
+            self._record_if_current(generation, self._store_count, query, count, split_list, suffix, extra)
             return
         with DelayCommit(self, silence=True):
             if not query and not suffix:
@@ -781,12 +810,7 @@ class PostgresStatsTable(PostgresBase):
                 data = [cols, vals, split_list]
             else:
                 updater = SQL("UPDATE {0} SET count = %s WHERE cols = %s AND values = %s AND split = %s")
-        try:
-            # This will fail if we don't have write permission,
-            # for example, if we're running as the lmfdb user
-            self._execute(updater.format(Identifier(self.counts + suffix)), data)
-        except DatabaseError:
-            pass
+        self._execute(updater.format(Identifier(self.counts + suffix)), data)
         # We also store the total count in meta_tables to improve startup
         # speed -- but only for the live table: a suffixed count (e.g. of a
         # _tmp table staged for reload) must not overwrite the live total.
@@ -933,9 +957,7 @@ class PostgresStatsTable(PostgresBase):
         - ``generation`` -- as in :meth:`_record_count`
         """
         if generation is not None:
-            with self._recording_transaction():
-                if self._may_record(generation):
-                    self._store_count_distinct(cols, query, count, suffix)
+            self._record_if_current(generation, self._store_count_distinct, cols, query, count, suffix)
             return
         self._store_count_distinct(cols, query, count, suffix)
 
@@ -954,12 +976,7 @@ class PostgresStatsTable(PostgresBase):
             # flag a write had just cleared, so the misspelling went unnoticed
             # until the physical lookup started sending rows down it.
             updater = SQL("UPDATE {0} SET value = %s WHERE cols = %s AND stat = %s AND constraint_cols = %s AND constraint_values = %s")
-        try:
-            # This will fail if we don't have write permission,
-            # for example, if we're running as the lmfdb user
-            self._execute(updater.format(Identifier(self.stats + suffix)), data)
-        except DatabaseError:
-            pass
+        self._execute(updater.format(Identifier(self.stats + suffix)), data)
 
     def count_distinct(self, col, query={}, record=False):
         """
@@ -1192,9 +1209,7 @@ class PostgresStatsTable(PostgresBase):
         - ``generation`` -- as in :meth:`_record_count`
         """
         if generation is not None:
-            with self._recording_transaction():
-                if self._may_record(generation):
-                    self._store_statistic(col, ccols, cvals, m, kind)
+            self._record_if_current(generation, self._store_statistic, col, ccols, cvals, m, kind)
             return
         self._store_statistic(col, ccols, cvals, m, kind)
 
@@ -1202,31 +1217,28 @@ class PostgresStatsTable(PostgresBase):
         """
         The write :meth:`_record_statistic` makes, once it has decided to.
         """
-        try:
-            # Replace the row under this key if there is one.  ``max`` and
-            # friends only get here when the gated lookup missed, which
-            # happens both when nothing is recorded and when the table is
-            # invalid -- so the physical lookup is what distinguishes "record
-            # this" from "correct what is recorded", and without it every
-            # max/min/sum taken on an invalid table left another row behind.
-            present, _ = self._cached_statistic(col, ccols, cvals, kind)
-            if present:
-                updater = SQL(
-                    "UPDATE {0} SET value = %s "
-                    "WHERE cols = %s AND stat = %s AND threshold IS NULL "
-                    "AND constraint_cols = %s AND constraint_values = %s"
-                )
-                values = [m, Json([col]), kind, ccols, cvals]
-            else:
-                updater = SQL(
-                    "INSERT INTO {0} "
-                    "(cols, stat, value, constraint_cols, constraint_values) "
-                    "VALUES (%s, %s, %s, %s, %s)"
-                )
-                values = [Json([col]), kind, m, ccols, cvals]
-            self._execute(updater.format(Identifier(self.stats)), values)
-        except Exception:
-            pass
+        # Replace the row under this key if there is one.  ``max`` and
+        # friends only get here when the gated lookup missed, which
+        # happens both when nothing is recorded and when the table is
+        # invalid -- so the physical lookup is what distinguishes "record
+        # this" from "correct what is recorded", and without it every
+        # max/min/sum taken on an invalid table left another row behind.
+        present, _ = self._cached_statistic(col, ccols, cvals, kind)
+        if present:
+            updater = SQL(
+                "UPDATE {0} SET value = %s "
+                "WHERE cols = %s AND stat = %s AND threshold IS NULL "
+                "AND constraint_cols = %s AND constraint_values = %s"
+            )
+            values = [m, Json([col]), kind, ccols, cvals]
+        else:
+            updater = SQL(
+                "INSERT INTO {0} "
+                "(cols, stat, value, constraint_cols, constraint_values) "
+                "VALUES (%s, %s, %s, %s, %s)"
+            )
+            values = [Json([col]), kind, m, ccols, cvals]
+        self._execute(updater.format(Identifier(self.stats)), values)
 
     def max(self, col, constraint={}, record=True):
         """
@@ -1580,6 +1592,45 @@ class PostgresStatsTable(PostgresBase):
         ).format(Identifier(self.stats + suffix), thresh)
         self._execute(deleter, values)
 
+    def _begin_build(self, mode, suffix):
+        """
+        Start a family build in its :meth:`_recording_transaction`: take the
+        writer's lock, or read the generation a reader's build is checked
+        against.  Returns that generation (None when there is nothing to check).
+        """
+        if suffix or mode == "never":
+            return None
+        if mode == "writer":
+            self._lock_stats_recorders(self.search_table)
+            return None
+        return self._cache_generation()
+
+    def _finish_build(self, mode, own, generation, store):
+        """
+        Store a computed family with ``store()`` if ``mode`` allows it now;
+        return whether it was stored.
+        """
+        if mode == "never":
+            return False
+        if generation is None:
+            store()
+            return True
+        if not self._may_record(generation, own):
+            self._logger.info("Not recording statistics computed before a later write")
+            return False
+        return self._store_optionally(own, store)
+
+    def _insert_family(self, counts, stats, suffix):
+        """
+        Insert a family's stats rows, and its counts rows in place of any
+        under the same keys.
+        """
+        inserter = SQL("INSERT INTO {0} (cols, stat, value, constraint_cols, constraint_values, threshold) VALUES %s")
+        self._execute(inserter.format(Identifier(self.stats + suffix)), stats, values_list=True)
+        self._delete_superseded_counts(counts, suffix=suffix)
+        inserter = SQL("INSERT INTO {0} (cols, values, count, split, extra) VALUES %s")
+        self._execute(inserter.format(Identifier(self.counts + suffix)), counts, values_list=True)
+
     def add_numstats(self, col, grouping, constraint=None, threshold=None, suffix=""):
         """
         For each value taken on by the columns in ``grouping``, numerical statistics on ``col`` (min, max, avg) will be added.
@@ -1601,11 +1652,18 @@ class PostgresStatsTable(PostgresBase):
             count surpasses this threshold will be included.
         - ``suffix`` -- if given, the counts will be performed on the table with the suffix appended.
         """
-        self._build_numstats(col, grouping, constraint, threshold, suffix)
+        self._build_numstats(col, grouping, constraint, threshold, suffix, mode="writer")
 
-    def _build_numstats(self, col, grouping, constraint=None, threshold=None, suffix=""):
+    def _build_numstats(self, col, grouping, constraint=None, threshold=None, suffix="",
+                        mode="if_current"):
         """
         :meth:`add_numstats`, returning what it computed.
+
+        ``mode`` says what may be stored: ``"writer"`` (an explicit call, as
+        from :meth:`add_stats`) takes :meth:`_lock_stats_recorders` before
+        computing and stores, raising on failure; ``"if_current"`` (a reader
+        building a family it needs) stores only if :meth:`_may_record` allows
+        it; ``"never"`` only computes, even if the family is recorded.
 
         OUTPUT:
 
@@ -1637,12 +1695,12 @@ class PostgresStatsTable(PostgresBase):
         # cannot be concatenated with the grouping list.
         cgcols = list(ccols.adapted) + grouping
         jcgcols = Json(sorted(cgcols))
-        if self._has_numstats(jcol, Json(cgcols), cvals, threshold, suffix=suffix):
+        if mode != "never" and self._has_numstats(jcol, Json(cgcols), cvals, threshold, suffix=suffix):
             self._logger.info("Numstats already exist")
             return None
         now = time.time()
-        with self._recording_transaction():
-            generation = self._cache_generation(suffix=suffix)
+        with self._recording_transaction() as own:
+            generation = self._begin_build(mode, suffix)
             counts_to_add = []
             stats_to_add = []
             total = 0
@@ -1682,32 +1740,21 @@ class PostgresStatsTable(PostgresBase):
             # so instead we delete the rows being replaced first.  The ntotal
             # row cannot collide: it is inserted with the same key that
             # _has_numstats checked above, so we would have returned already.
-            if generation is not None and not self._may_record(generation):
-                self._logger.info("Not recording numstats computed before a later write")
-                return BuiltFamily(False, counts_to_add, stats_to_add)
-            self._delete_superseded_stats(
-                jcol,
-                ["avg", "min", "max"],
-                jcgcols,
-                [row[1] for row in counts_to_add],
-                threshold,
-                suffix=suffix,
-            )
-            inserter = SQL("INSERT INTO {0} (cols, stat, value, constraint_cols, constraint_values, threshold) VALUES %s")
-            self._execute(
-                inserter.format(Identifier(self.stats + suffix)),
-                stats_to_add,
-                values_list=True,
-            )
-            self._delete_superseded_counts(counts_to_add, suffix=suffix)
-            inserter = SQL("INSERT INTO {0} (cols, values, count, split, extra) VALUES %s")
-            self._execute(
-                inserter.format(Identifier(self.counts + suffix)),
-                counts_to_add,
-                values_list=True,
-            )
-        self._logger.info("Added numstats in %.3f secs" % (time.time() - now))
-        return BuiltFamily(True, counts_to_add, stats_to_add)
+            def store():
+                self._delete_superseded_stats(
+                    jcol,
+                    ["avg", "min", "max"],
+                    jcgcols,
+                    [row[1] for row in counts_to_add],
+                    threshold,
+                    suffix=suffix,
+                )
+                self._insert_family(counts_to_add, stats_to_add, suffix)
+
+            stored = self._finish_build(mode, own, generation, store)
+        if stored:
+            self._logger.info("Added numstats in %.3f secs" % (time.time() - now))
+        return BuiltFamily(stored, counts_to_add, stats_to_add)
 
     def _has_numstats(self, jcol, cgcols, cvals, threshold, suffix=""):
         """
@@ -1961,12 +2008,19 @@ class PostgresStatsTable(PostgresBase):
 
         Returns a boolean: whether any counts were stored.
         """
-        built = self._build_stats(cols, constraint, threshold, split_list, suffix)
+        built = self._build_stats(cols, constraint, threshold, split_list, suffix, mode="writer")
         return None if built is None else built.stored
 
-    def _build_stats(self, cols, constraint=None, threshold=None, split_list=False, suffix=""):
+    def _build_stats(self, cols, constraint=None, threshold=None, split_list=False, suffix="",
+                     mode="if_current"):
         """
         :meth:`add_stats`, returning what it computed.
+
+        ``mode`` says what may be stored: ``"writer"`` (an explicit call, as
+        from :meth:`add_stats`) takes :meth:`_lock_stats_recorders` before
+        computing and stores, raising on failure; ``"if_current"`` (a reader
+        building a family it needs) stores only if :meth:`_may_record` allows
+        it; ``"never"`` only computes, even if the family is recorded.
 
         OUTPUT:
 
@@ -1976,14 +2030,14 @@ class PostgresStatsTable(PostgresBase):
         have been) inserted.  Readers answer from these when nothing was
         stored, so that a skipped recording never changes their answer.
         """
-        if self._db._read_only:
+        if self._db._read_only and mode != "never":
             self._logger.info("Read only mode, not recording stats")
             return None
         if split_list and threshold is not None:
             raise ValueError("split_list and threshold not simultaneously supported")
         cols = sorted(cols)
         where, values, constraint, ccols, cvals, allcols = self._process_constraint(cols, constraint)
-        if self._has_stats(Json(cols), ccols, cvals, threshold, split_list, suffix=suffix):
+        if mode != "never" and self._has_stats(Json(cols), ccols, cvals, threshold, split_list, suffix=suffix):
             self._logger.info("Statistics already exist")
             return None
         now = time.time()
@@ -2007,8 +2061,8 @@ class PostgresStatsTable(PostgresBase):
             avg = 0
             mn = None
             mx = None
-        with self._recording_transaction():
-            generation = self._cache_generation(suffix=suffix)
+        with self._recording_transaction() as own:
+            generation = self._begin_build(mode, suffix)
             cur = self._compute_stats(cols, where, values, constraint, threshold, split_list, suffix)
             for countvec in cur:
                 seen_one = True
@@ -2069,23 +2123,12 @@ class PostgresStatsTable(PostgresBase):
                     (Json(c), Json(v), ct, True, False)
                     for ((c, v), ct) in to_add.items()
                 ]
-            if generation is not None and not self._may_record(generation):
-                self._logger.info("Not recording statistics computed before a later write")
-                return BuiltFamily(False, to_add, stats)
-            self._delete_superseded_stats(jcols, [s[1] for s in stats], ccols, [cvals], threshold, suffix=suffix)
-            inserter = SQL("INSERT INTO {0} (cols, stat, value, constraint_cols, constraint_values, threshold) VALUES %s")
-            self._execute(
-                inserter.format(Identifier(self.stats + suffix)),
-                stats,
-                values_list=True,
-            )
-            self._delete_superseded_counts(to_add, suffix=suffix)
-            inserter = SQL("INSERT INTO {0} (cols, values, count, split, extra) VALUES %s")
-            self._execute(
-                inserter.format(Identifier(self.counts + suffix)),
-                to_add,
-                values_list=True,
-            )
+            def store():
+                self._delete_superseded_stats(jcols, [s[1] for s in stats], ccols, [cvals], threshold, suffix=suffix)
+                self._insert_family(to_add, stats, suffix)
+
+            stored = self._finish_build(mode, own, generation, store)
+        if stored:
             if len(to_add) > 10000:
                 logging.warning(
                     "{:d} rows were just inserted to".format(len(to_add))
@@ -2096,8 +2139,8 @@ class PostgresStatsTable(PostgresBase):
                     + "db.{}.stats._clear_stats_counts()".format(self.search_table)
                     + " and rebuilding the stats more carefully."
                 )
-        self._logger.info("Added stats in %.3f secs" % (time.time() - now))
-        return BuiltFamily(True, to_add, stats)
+            self._logger.info("Added stats in %.3f secs" % (time.time() - now))
+        return BuiltFamily(stored, to_add, stats)
 
     def _approx_most_common(self, col, n):
         """
@@ -2475,7 +2518,7 @@ ORDER BY v.ord LIMIT %s"""
         base_url,
         buckets=None,
         recursing=False,
-        unstored=(),
+        source=None,
     ):
         """
         Utility function used in ``display_data``, used to generate data for stats tables.
@@ -2494,8 +2537,9 @@ ORDER BY v.ord LIMIT %s"""
         - ``query_formatter`` -- a dictionary whose keys are column names and whose values are functions that take a value of that column as input and return a string for inclusion in a url argument list
         - ``base_url`` -- the initial part of the url, including the '?' (and possibly some universal arguments)
         - ``buckets`` -- a dictionary with column names and keys and lists of strings as values.  See ``_bucket_iterator`` for more details
-        - ``unstored`` -- used internally: counts rows built on the first pass
-          but not stored, answered from alongside the counts table
+        - ``source`` -- used internally: counts rows computed for every family
+          this call covers, read in place of the counts table when one of them
+          could not be stored
 
         OUTPUT:
 
@@ -2536,9 +2580,20 @@ ORDER BY v.ord LIMIT %s"""
             allcols = sorted(cols)
             selecter_values = [split_list, Json(allcols)]
         positions = [allcols.index(x) for x in cols]
-        selecter = SQL("SELECT values, count FROM {0} WHERE {1}").format(
-            Identifier(self.counts), SQL(" AND ").join(selecter_constraints)
-        )
+        if source is None:
+            selecter = SQL("SELECT values, count FROM {0} WHERE {1}").format(
+                Identifier(self.counts), SQL(" AND ").join(selecter_constraints)
+            )
+        else:
+            # The same predicates, applied to the computed rows.
+            selecter = SQL(
+                "SELECT values, count FROM jsonb_to_recordset(%s::jsonb) "
+                "AS c(cols jsonb, values jsonb, count bigint, split boolean) WHERE {0}"
+            ).format(SQL(" AND ").join(selecter_constraints))
+            selecter_values = [Json([
+                {"cols": row[0].obj, "values": row[1].obj, "count": row[2], "split": row[3]}
+                for row in source
+            ])] + selecter_values
         headers = [[] for _ in cols]
         default_proportion = "      0.00%" if len(cols) == 1 else ""
 
@@ -2557,13 +2612,7 @@ ORDER BY v.ord LIMIT %s"""
         if buckets:
             buckets_seen = set()
             bucket_positions = [i for (i, col) in enumerate(cols) if col in buckets]
-        rows = list(self._execute(selecter, values=selecter_values))
-        if unstored:
-            # Built for exactly these columns and constraint, so the SELECT's
-            # filters hold of them apart from the positive count.
-            rows.extend(rec for rec in self._unstored_counts(unstored) if rec[1] > 0)
-        unstored = list(unstored)
-        for values, count in rows:
+        for values, count in self._execute(selecter, values=selecter_values):
             values = [values[i] for i in positions]
             if any(
                 isinstance(val, dict)
@@ -2586,21 +2635,22 @@ ORDER BY v.ord LIMIT %s"""
                     buckets_seen.add(tuple(values[i] for i in bucket_positions))
             data[values] = D
         # Ensure that we have all the statistics necessary
-        ok = True
-        if not buckets:
+        if recursing:
+            families, missing = [], []
+        elif not buckets:
             # Just check that the results are nonempty
-            if not data and not recursing:
-                built = self._build_stats(cols, constraint, split_list=split_list)
-                if built is not None and not built.stored:
-                    unstored.extend(built.counts)
-                ok = False
-        elif buckets:
+            families = [(cols, constraint, split_list)]
+            missing = [] if data else [0]
+        else:
             # Make sure that every bucket is hit in data
             bcols = [col for col in cols if col in buckets]
             ucols = [col for col in cols if col not in buckets]
-            for bucketed_constraint in self._bucket_iterator(buckets, constraint):
+            families = [(ucols, bc, False) for bc in self._bucket_iterator(buckets, constraint)]
+            missing = []
+            for i, (_, bucketed_constraint, _) in enumerate(families):
                 cseen = tuple(formatter[col](bucketed_constraint[col]) for col in bcols)
-                if cseen not in buckets_seen and not recursing:
+                if cseen not in buckets_seen:
+                    missing.append(i)
                     logging.info(
                         "Adding statistics for %s with constraints %s"
                         % (
@@ -2611,11 +2661,20 @@ ORDER BY v.ord LIMIT %s"""
                             ),
                         )
                     )
-                    built = self._build_stats(ucols, bucketed_constraint)
-                    if built is not None and not built.stored:
-                        unstored.extend(built.counts)
-                    ok = False
-        if not recursing and not ok:
+        if missing:
+            built = {}
+            for i in missing:
+                fcols, fconstraint, fsplit = families[i]
+                built[i] = self._build_stats(fcols, fconstraint, split_list=fsplit)
+            if any(b is not None and not b.stored for b in built.values()):
+                # Not everything could be stored, so the cache cannot be read
+                # back: answer from one source, every family computed now.
+                source = []
+                for i, (fcols, fconstraint, fsplit) in enumerate(families):
+                    b = built.get(i)
+                    if b is None:
+                        b = self._build_stats(fcols, fconstraint, split_list=fsplit, mode="never")
+                    source.extend(b.counts)
             return self._get_values_counts(
                 cols,
                 constraint,
@@ -2625,7 +2684,7 @@ ORDER BY v.ord LIMIT %s"""
                 base_url,
                 buckets,
                 recursing=True,
-                unstored=unstored,
+                source=source,
             )
         if len(cols) == 1:
             return headers[0], data
@@ -2693,7 +2752,7 @@ ORDER BY v.ord LIMIT %s"""
                 try:
                     self._copy_from_stdin(F, self.search_table + "_oldstats")
                 except Exception:
-                    self.conn.rollback()
+                    self._db._rollback()
                     raise
         print("Oldstats created successfully")
 

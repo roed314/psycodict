@@ -479,12 +479,11 @@ class PostgresBase():
                 else:
                     raise
             else:
-                self.conn.rollback()
-                self._db._rolled_back()
+                self._db._rollback()
                 raise
         else:
             if commit or (commit is None and self._db._nocommit_stack == 0):
-                self.conn.commit()
+                self._db._commit()
         return cur
 
     def _lock_stats_recorders(self, search_table):
@@ -493,11 +492,11 @@ class PostgresBase():
         lock that a reader holds shared while it checks and records a cached
         value (see :meth:`PostgresStatsTable._may_record`).
 
-        The lock order is: this lock before any lock on ``search_table``'s
-        ``meta_tables`` row or on its counts and stats relations, in every
-        transaction that writes them.  Every helper that writes the row takes
-        it first (advisory transaction locks are reentrant), so the rule holds
-        however many of them a write path calls, in whatever order.  An
+        The lock order is: a transaction that changes ``search_table`` takes
+        this lock before its first access to the live table, its
+        ``meta_tables`` row or its counts and stats relations (see
+        :meth:`PostgresTable._writing`).  Every helper that writes the row
+        also takes it first; advisory transaction locks are reentrant.  An
         advisory lock rather than a row lock because ``SELECT ... FOR SHARE``
         needs ``UPDATE``, and the webserver role has only ``SELECT`` there.
         """
@@ -1019,7 +1018,7 @@ class PostgresBase():
                     for data in copy:
                         F.write(bytes(data).decode())
             except Exception:
-                self.conn.rollback()
+                self._db._rollback()
                 raise
             else:
                 if not silent:
@@ -1708,7 +1707,7 @@ class PostgresBase():
                 try:
                     self._copy_from_stdin(F, meta_name, file_cols, sep)
                 except Exception:
-                    self.conn.rollback()
+                    self._db._rollback()
                     raise
 
             version = self._get_current_meta_version(meta_name, search_table) + 1

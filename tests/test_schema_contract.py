@@ -374,6 +374,28 @@ def test_approx_most_common_reads_the_selected_schema(shadowed_pair):
     assert sum(decoy.values()) == pytest.approx(3000, rel=0.25)
 
 
+def test_values_counts_read_the_selected_schema(shadowed_pair):
+    """
+    Both sources of ``_get_values_counts`` -- the stored counts table and the
+    rows a builder computed but did not store -- describe this schema's table.
+    """
+    mine, public = shadowed_pair
+    expected = {"True": 67, "False": 133}
+
+    def counts(table, **kwds):
+        _, data = table.stats._get_values_counts(
+            ["flag"], {}, False, {"flag": str}, {"flag": str}, "?", **kwds
+        )
+        return {key: value["count"] for key, value in data.items()}
+
+    built = mine.stats._build_stats(["flag"], mode="never")
+    assert counts(mine, source=built.counts) == expected
+    mine.stats.saving = True
+    public.stats.saving = True
+    assert counts(public) == {"True": 1000, "False": 2000}
+    assert counts(mine) == expected
+
+
 def test_the_stats_recorder_lock_is_per_schema(shadowed_pair):
     """
     A writer holding the recorder lock on ``public.same_name`` does not stop a
@@ -386,7 +408,8 @@ def test_the_stats_recorder_lock_is_per_schema(shadowed_pair):
     generation = mine.stats._cache_generation()
     with DelayCommit(public):
         public._lock_stats_recorders(public.search_table)
-        assert mine.stats._may_record(generation)
+        with mine.stats._recording_transaction() as own:
+            assert own and mine.stats._may_record(generation, own)
 
 
 @pytest.mark.parametrize("writer_quotes", [False, True])
@@ -409,8 +432,10 @@ def test_the_stats_recorder_lock_ignores_quote_all_identifiers(
         generation = reader.stats._cache_generation()
         with DelayCommit(writer):
             writer._lock_stats_recorders(writer.search_table)
-            assert not reader.stats._may_record(generation)
-        assert reader.stats._may_record(generation)
+            with reader.stats._recording_transaction() as own:
+                assert own and not reader.stats._may_record(generation, own)
+        with reader.stats._recording_transaction() as own:
+            assert reader.stats._may_record(generation, own)
     finally:
         writer._execute(SQL("RESET quote_all_identifiers"))
         other.conn.close()
