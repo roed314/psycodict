@@ -443,9 +443,12 @@ class PostgresStatsTable(PostgresBase):
 
         In a caller's transaction only a session already holding the exclusive
         side records -- it is the writer, and nothing else can commit
-        meanwhile.  Any other caller is left alone: its snapshot may predate a
-        write, and a shared lock held to its commit would deadlock against
-        its own later write if another caller did the same.
+        meanwhile -- and only if its snapshot is current: under READ
+        COMMITTED, or once it has written the ``meta_tables`` row itself
+        (which fails from a snapshot older than another write of it).  Any
+        other caller is left alone: its snapshot may predate a write, and a
+        shared lock held to its commit would deadlock against its own later
+        write if another caller did the same.
         """
         cur = self._execute(
             SQL(
@@ -453,12 +456,14 @@ class PostgresStatsTable(PostgresBase):
                 "WHEN EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
                 "AND pid = pg_backend_pid() AND mode = 'ExclusiveLock' AND granted "
                 "AND classid = hashtext('psycodict.stats')::oid "
-                "AND objid = hashtext(%s)::oid AND objsubid = 2) THEN true "
+                "AND objid = hashtext(%s)::oid AND objsubid = 2) THEN "
+                "current_setting('transaction_isolation') = 'read committed' "
+                "OR (SELECT xmin FROM meta_tables WHERE name = %s) = pg_current_xact_id()::xid "
                 "WHEN NOT %s THEN false "
                 "ELSE pg_try_advisory_xact_lock_shared(hashtext('psycodict.stats'), hashtext(%s)) "
                 "END"
             ),
-            [self.search_table, own, self.search_table],
+            [self.search_table, self.search_table, own, self.search_table],
         )
         if not cur.fetchone()[0]:
             return False
@@ -1586,14 +1591,24 @@ class PostgresStatsTable(PostgresBase):
 
     def _begin_build(self, mode, suffix):
         """
-        Start a family build in its :meth:`_recording_transaction`: take the
-        writer's lock, or read the generation a reader's build is checked
-        against.  Returns that generation (None when there is nothing to check).
+        Start a family build in its :meth:`_recording_transaction`, before it
+        reads the cache or the table: take the writer's lock, or read the
+        generation a reader's build is checked against.  Returns that
+        generation (None when there is nothing to check).
+
+        The lock does not move a REPEATABLE READ snapshot taken before it, so
+        the writer also locks the ``meta_tables`` row, which every data write
+        updates: from a snapshot older than the last such write, that raises a
+        serialization failure rather than storing what the snapshot shows.
         """
         if suffix or mode == "never":
             return None
         if mode == "writer":
             self._lock_stats_recorders(self.search_table)
+            self._execute(
+                SQL("SELECT 1 FROM meta_tables WHERE name = %s FOR UPDATE"),
+                [self.search_table],
+            )
             return None
         return self._cache_generation()
 
@@ -1687,12 +1702,12 @@ class PostgresStatsTable(PostgresBase):
         # cannot be concatenated with the grouping list.
         cgcols = list(ccols.adapted) + grouping
         jcgcols = Json(sorted(cgcols))
-        if mode != "never" and self._has_numstats(jcol, Json(cgcols), cvals, threshold, suffix=suffix):
-            self._logger.info("Numstats already exist")
-            return None
         now = time.time()
         with self._recording_transaction() as own:
             generation = self._begin_build(mode, suffix)
+            if mode != "never" and self._has_numstats(jcol, Json(cgcols), cvals, threshold, suffix=suffix):
+                self._logger.info("Numstats already exist")
+                return None
             counts_to_add = []
             stats_to_add = []
             total = 0
@@ -2001,7 +2016,7 @@ class PostgresStatsTable(PostgresBase):
         Returns a boolean: whether any counts were stored.
         """
         built = self._build_stats(cols, constraint, threshold, split_list, suffix, mode="writer")
-        return None if built is None else built.stored
+        return None if built is None else built.stored and bool(built.counts)
 
     def _build_stats(self, cols, constraint=None, threshold=None, split_list=False, suffix="",
                      mode="if_current"):
@@ -2029,9 +2044,6 @@ class PostgresStatsTable(PostgresBase):
             raise ValueError("split_list and threshold not simultaneously supported")
         cols = sorted(cols)
         where, values, constraint, ccols, cvals, allcols = self._process_constraint(cols, constraint)
-        if mode != "never" and self._has_stats(Json(cols), ccols, cvals, threshold, split_list, suffix=suffix):
-            self._logger.info("Statistics already exist")
-            return None
         now = time.time()
         seen_one = False
         if split_list:
@@ -2055,6 +2067,9 @@ class PostgresStatsTable(PostgresBase):
             mx = None
         with self._recording_transaction() as own:
             generation = self._begin_build(mode, suffix)
+            if mode != "never" and self._has_stats(Json(cols), ccols, cvals, threshold, split_list, suffix=suffix):
+                self._logger.info("Statistics already exist")
+                return None
             cur = self._compute_stats(cols, where, values, constraint, threshold, split_list, suffix)
             for countvec in cur:
                 seen_one = True
@@ -2087,11 +2102,9 @@ class PostgresStatsTable(PostgresBase):
                         mx = val
 
             if not seen_one:
-                self._logger.info(
-                    "No rows exceeded the threshold; returning after %.3f secs"
-                    % (time.time() - now)
-                )
-                return BuiltFamily(False, [], [])
+                # Recorded all the same, as a total of 0 with no counts, so
+                # that the family is known to be empty rather than missing.
+                self._logger.info("No rows exceeded the threshold")
             jcols = Json(cols)
             if split_list:
                 stats = [(jcols, "split_total", total, ccols, cvals, threshold)]
@@ -2189,11 +2202,14 @@ ORDER BY v.ord LIMIT %s"""
 
         - ``extra`` -- if false, only delete the rows of the counts table not marked as extra.
         """
-        deleter = SQL("DELETE FROM {0}")
-        self._execute(deleter.format(Identifier(self.stats + suffix)))
-        if not extra:
-            deleter = SQL("DELETE FROM {0} WHERE extra IS NOT TRUE")  # false and null
-        self._execute(deleter.format(Identifier(self.counts + suffix)))
+        with DelayCommit(self, silence=True):
+            if not suffix:
+                self._lock_stats_recorders(self.search_table)
+            deleter = SQL("DELETE FROM {0}")
+            self._execute(deleter.format(Identifier(self.stats + suffix)))
+            if not extra:
+                deleter = SQL("DELETE FROM {0} WHERE extra IS NOT TRUE")  # false and null
+            self._execute(deleter.format(Identifier(self.counts + suffix)))
 
     def add_stats_auto(self, cols=None, constraints=[None], max_depth=None, threshold=1000):
         """
@@ -2209,6 +2225,7 @@ ORDER BY v.ord LIMIT %s"""
         - ``threshold`` -- only counts above this value will be included.
         """
         with DelayCommit(self, silence=True):
+            self._lock_stats_recorders(self.search_table)
             if cols is None:
                 cols = self._common_cols()
             for constraint in constraints:
@@ -2650,7 +2667,7 @@ ORDER BY v.ord LIMIT %s"""
             for i in missing:
                 fcols, fconstraint, fsplit = families[i]
                 built[i] = self._build_stats(fcols, fconstraint, split_list=fsplit)
-            if any(b is not None and not b.stored for b in built.values()):
+            if any(b is not None and not b.stored and b.counts for b in built.values()):
                 # Not everything could be stored, so the cache cannot be read
                 # back: answer from one source, every family computed now.
                 source = []
@@ -2717,8 +2734,9 @@ ORDER BY v.ord LIMIT %s"""
         if avg:
             # Modify totaler_values in place since query for avg is very similar
             totaler_values[1] = "avg"
-            cur_avg = self._execute(totaler, values=totaler_values)
-            avg = cur_avg.fetchone()[0]
+            row = self._execute(totaler, values=totaler_values).fetchone()
+            # A family recorded as empty has a total and no average.
+            avg = None if row is None else row[0]
         else:
             avg = False
         return total, avg
