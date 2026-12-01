@@ -420,8 +420,10 @@ hardening standalone use; the highlights:
   touching the table, so writers and refreshes take their locks in one order.
   When recording is skipped, or fails for want of privileges, the call still
   answers from what it computed, and a failed recording never rolls back a
-  caller's transaction. An explicit `add_stats` or `add_numstats` is a write
-  and takes the lock before computing.
+  caller's transaction. An explicit `add_stats` or `add_numstats` is a write:
+  it takes the lock before reading anything, and raises rather than storing
+  from a REPEATABLE READ snapshot older than the last write. An empty family
+  is recorded as a total of 0.
 - **Every replacement and bulk path makes its validity transition, in the
   transaction that does the work.** `update_from_file` (in place or not),
   `rewrite`, `reload`, `reload_all`, `reload_revert` and the staged swaps could
