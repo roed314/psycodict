@@ -873,7 +873,7 @@ class PostgresSearchTable(PostgresTable):
                     getattr(cur, "withhold", False) # to assure that it is a buffered (server side) cursor
                     and self._db._nocommit_stack == 0 # and there is nothing to commit
                 ):
-                    cur.connection.commit()
+                    self._db._commit()
 
     ##################################################################
     # Methods for querying                                           #
