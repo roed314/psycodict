@@ -1729,6 +1729,99 @@ def test_a_write_committed_during_a_resort_survives_it(
         assert live.lucky({"label": "l3"}, "n") == 30
 
 
+def test_a_rewrite_applies_to_the_rows_it_read_despite_a_resort(
+    db, table_factory, other_handle
+):
+    """
+    rewrite() exports rows by id and applies the file by id; a resort
+    renumbering in between would make it update whichever rows now hold
+    those ids.  The resort waits for the whole rewrite instead.
+    """
+    table = table_factory(columns=[("n", "integer"), ("label", "text")], sort=["n"])
+    table.insert_many([{"n": 4, "label": "l1"}, {"n": 2, "label": "l2"}, {"n": 3, "label": "l3"}])
+    resorter = twin(table, other_handle)
+    reached, go = threading.Event(), threading.Event()
+    _pause(table, "update_from_file", reached, go, after=False)
+    failures = []
+    rewrite_thread = _in_thread(
+        lambda: table.rewrite(
+            lambda rec: dict(rec, n=rec["n"] + 10), query={"label": "l1"}, restat=False
+        ),
+        failures,
+    )
+    resort_thread = None
+    try:
+        assert reached.wait(TIMEOUT)
+        resort_thread = _in_thread(resorter.resort, failures)
+        _wait_until_waiting(other_handle.conn.info.backend_pid)
+    finally:
+        go.set()
+        rewrite_thread.join(TIMEOUT)
+        if resort_thread is not None:
+            resort_thread.join(TIMEOUT)
+    assert not rewrite_thread.is_alive() and not resort_thread.is_alive()
+    assert not failures, failures
+    live = db[table.search_table]
+    rows = [(rec["n"], rec["label"]) for rec in live.search({}, ["n", "label"], sort=["n"])]
+    assert rows == [(2, "l2"), (3, "l3"), (14, "l1")]
+
+
+@pytest.mark.parametrize("operation, pause_at, after", [
+    ("resort", "copy_to", True),
+    ("resort", "_swap_in_tmp", False),
+    ("rewrite", "update_from_file", False),
+    ("rewrite", "_swap_in_tmp", False),
+])
+@pytest.mark.parametrize("builder", ["add_stats", "add_numstats", "add_stats_auto"])
+def test_a_stats_builder_waits_for_a_resort_without_deadlock(
+    cached_table, other_handle, builder, operation, pause_at, after
+):
+    """
+    resort() and rewrite() hold the writer lock from their read to their
+    swap.  An explicit builder on another connection -- inside a
+    DelayCommit, or add_stats_auto on its own -- queues behind them rather
+    than holding a cache relation or the meta row the swap needs.
+    """
+    name = cached_table.search_table
+    other = twin(cached_table, other_handle)
+    reached, go = threading.Event(), threading.Event()
+    _pause(cached_table, pause_at, reached, go, after=after)
+    failures = []
+
+    def build():
+        if builder == "add_stats_auto":
+            other.stats.add_stats_auto(cols=["flag"], max_depth=1, threshold=1)
+            return
+        with DelayCommit(other):
+            if builder == "add_stats":
+                other.stats.add_stats(["flag"])
+            else:
+                other.stats.add_numstats("n", ["flag"])
+
+    if operation == "resort":
+        run = cached_table.resort
+    else:
+        def run():
+            cached_table.rewrite(lambda rec: dict(rec, num=rec["num"] + 1), restat=True)
+    resort_thread = _in_thread(run, failures)
+    build_thread = None
+    try:
+        assert reached.wait(TIMEOUT)
+        build_thread = _in_thread(build, failures)
+        _wait_until_waiting(other_handle.conn.info.backend_pid)
+    finally:
+        go.set()
+        resort_thread.join(TIMEOUT)
+        if build_thread is not None:
+            build_thread.join(TIMEOUT)
+    assert not resort_thread.is_alive() and not build_thread.is_alive()
+    assert not failures, failures
+    live = other_handle[name]
+    query = {"flag": True}
+    assert live.stats.count(query) == live.stats._slow_count(query, record=False)
+    assert stats_valid_in_meta(live) is True
+
+
 def test_a_writer_waits_for_a_reload_swap_without_deadlock(cached_table, other_handle, tmp_path):
     """
     The writer takes the stats lock before touching the live table, so it
@@ -2163,3 +2256,134 @@ def test_an_unstored_bucket_answer_keeps_the_constraint(table_factory, other_han
     with DelayCommit(reader):  # nothing can be recorded here
         answer = _values_counts(reader, {"n": 1}, buckets={"n": ["1", "2"]})
     assert answer == {"1": 1}
+
+
+@pytest.mark.parametrize("builder", ["add_stats", "add_numstats"])
+def test_an_explicit_build_does_not_publish_an_older_snapshot(
+    cached_table, other_handle, builder
+):
+    """
+    Taking the writer's lock does not move a REPEATABLE READ snapshot taken
+    before it; an explicit build from such a snapshot must fail rather than
+    store a family a committed write has made stale.
+    """
+    from psycopg import DatabaseError
+
+    builder_table = twin(cached_table, other_handle)
+    builder_table._execute(SQL(
+        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+    with pytest.raises(DatabaseError):
+        with DelayCommit(builder_table):
+            builder_table._execute(SQL("SELECT COUNT(*) FROM {0}").format(
+                Identifier(builder_table.search_table)))
+            cached_table.update({"label": "l198"}, {"flag": False}, restat=True)
+            if builder == "add_stats":
+                builder_table.stats.add_stats(["flag"])
+            else:
+                builder_table.stats.add_numstats("n", ["flag"])
+
+    if builder == "add_stats":
+        assert cached_table.stats.quick_count({"flag": True}) in (None, NFLAGGED - 1)
+        assert cached_table.stats.column_counts("flag")[True] == NFLAGGED - 1
+    else:
+        assert cached_table.stats.numstats("n", ["flag"])[(True,)]["max"] == 195
+
+
+def test_holding_the_writer_lock_does_not_validate_an_older_snapshot(
+    cached_table, other_handle
+):
+    """
+    A caller's transaction holding the exclusive lock records on a miss only
+    if its snapshot is current: under READ COMMITTED, or once it has itself
+    written the meta_tables row (which would have failed on a stale snapshot).
+    """
+    query = {"flag": True}
+    reader = twin(cached_table, other_handle)
+    reader.stats.saving = True
+    reader._execute(SQL(
+        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+    with DelayCommit(reader):
+        reader._execute(SQL("SELECT 1"))
+        cached_table.update({"label": "l0"}, {"flag": False}, restat=True)
+        reader._lock_stats_recorders(reader.search_table)
+        assert reader.stats.count(query, record=True) == NFLAGGED
+
+    truth = cached_table.stats._slow_count(query, record=False)
+    assert truth == NFLAGGED - 1
+    assert cached_table.stats.quick_count(query) in (None, truth)
+
+
+@pytest.mark.parametrize("cols,buckets", [
+    (["flag", "n"], {"n": ["1-2", "100-200"]}),
+    (["n", "flag"], {"n": ["1", "2", "99"]}),
+])
+def test_an_empty_bucket_does_not_recompute_the_others(
+    table_factory, monkeypatch, cols, buckets
+):
+    table = _small_table(table_factory, [1, 2, 2])
+    calls = []
+    original = table.stats._compute_stats
+
+    def counted(*args, **kwds):
+        calls.append(args)
+        return original(*args, **kwds)
+
+    monkeypatch.setattr(table.stats, "_compute_stats", counted)
+    formatter = {col: str for col in cols}
+    query_formatter = {col: (lambda v: "x=%s" % v) for col in cols}
+    answers = []
+    for _ in range(3):
+        del calls[:]
+        answers.append(table.stats._get_values_counts(
+            cols, {}, False, formatter, query_formatter, "?", buckets=buckets))
+    assert calls == []
+    assert answers[1] == answers[2]
+
+
+@pytest.mark.parametrize("builder", ["add_stats", "add_numstats"])
+def test_a_builder_in_a_transaction_does_not_deadlock_drop_table(
+    cached_table, other_handle, builder
+):
+    """
+    The builder's first look at the cache must come after the writer's lock:
+    otherwise it holds the stats relation while drop_table, holding the lock,
+    waits to drop it, and then waits for the lock itself.
+    """
+    name = cached_table.search_table
+    hook = "_has_stats" if builder == "add_stats" else "_has_numstats"
+    original = getattr(cached_table.stats, hook)
+    reached, go = threading.Event(), threading.Event()
+
+    def pause(*args, **kwds):
+        result = original(*args, **kwds)
+        reached.set()
+        go.wait(TIMEOUT)
+        return result
+
+    setattr(cached_table.stats, hook, pause)
+
+    def build():
+        with DelayCommit(cached_table):
+            if builder == "add_stats":
+                cached_table.stats.add_stats(["flag"])
+            else:
+                cached_table.stats.add_numstats("n", ["flag"])
+
+    failures = []
+    build_thread = _run(build, failures)
+    drop_thread = None
+    try:
+        assert reached.wait(TIMEOUT)
+        other_handle.refresh_tables()
+        pid = other_handle.conn.info.backend_pid
+        drop_thread = _run(lambda: other_handle.drop_table(name, force=True), failures)
+        _wait_until_waiting(pid)
+    finally:
+        go.set()
+        build_thread.join(TIMEOUT)
+        if drop_thread is not None:
+            drop_thread.join(TIMEOUT)
+        delattr(cached_table.stats, hook)
+    assert not build_thread.is_alive() and not drop_thread.is_alive()
+    assert not failures, failures
+    assert not cached_table._table_exists(name)
