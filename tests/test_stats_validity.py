@@ -1765,6 +1765,62 @@ def test_a_rewrite_applies_to_the_rows_it_read_despite_a_resort(
     assert rows == [(2, "l2"), (3, "l3"), (14, "l1")]
 
 
+@pytest.mark.parametrize("operation, pause_at, after", [
+    ("resort", "copy_to", True),
+    ("resort", "_swap_in_tmp", False),
+    ("rewrite", "update_from_file", False),
+    ("rewrite", "_swap_in_tmp", False),
+])
+@pytest.mark.parametrize("builder", ["add_stats", "add_numstats", "add_stats_auto"])
+def test_a_stats_builder_waits_for_a_resort_without_deadlock(
+    cached_table, other_handle, builder, operation, pause_at, after
+):
+    """
+    resort() and rewrite() hold the writer lock from their read to their
+    swap.  An explicit builder on another connection -- inside a
+    DelayCommit, or add_stats_auto on its own -- queues behind them rather
+    than holding a cache relation or the meta row the swap needs.
+    """
+    name = cached_table.search_table
+    other = twin(cached_table, other_handle)
+    reached, go = threading.Event(), threading.Event()
+    _pause(cached_table, pause_at, reached, go, after=after)
+    failures = []
+
+    def build():
+        if builder == "add_stats_auto":
+            other.stats.add_stats_auto(cols=["flag"], max_depth=1, threshold=1)
+            return
+        with DelayCommit(other):
+            if builder == "add_stats":
+                other.stats.add_stats(["flag"])
+            else:
+                other.stats.add_numstats("n", ["flag"])
+
+    if operation == "resort":
+        run = cached_table.resort
+    else:
+        def run():
+            cached_table.rewrite(lambda rec: dict(rec, num=rec["num"] + 1), restat=True)
+    resort_thread = _in_thread(run, failures)
+    build_thread = None
+    try:
+        assert reached.wait(TIMEOUT)
+        build_thread = _in_thread(build, failures)
+        _wait_until_waiting(other_handle.conn.info.backend_pid)
+    finally:
+        go.set()
+        resort_thread.join(TIMEOUT)
+        if build_thread is not None:
+            build_thread.join(TIMEOUT)
+    assert not resort_thread.is_alive() and not build_thread.is_alive()
+    assert not failures, failures
+    live = other_handle[name]
+    query = {"flag": True}
+    assert live.stats.count(query) == live.stats._slow_count(query, record=False)
+    assert stats_valid_in_meta(live) is True
+
+
 def test_a_writer_waits_for_a_reload_swap_without_deadlock(cached_table, other_handle, tmp_path):
     """
     The writer takes the stats lock before touching the live table, so it
