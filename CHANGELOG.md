@@ -339,6 +339,227 @@ hardening standalone use; the highlights:
   Connect — no long-lived token is stored anywhere. (#113)
 - `CITATION.cff`, so GitHub renders a citation for the package. (#124)
 
+### Fixed after the first release candidates
+
+- **`max_id` and `min_id` compose the table name they are given.** Both took a
+  `table=` argument and formatted it into the statement as text, so a name
+  needing quotes was a syntax error and a name carrying its own statement ran
+  it. Both now use `Identifier`. `max_id` returns -1 for an empty table, which
+  is the only empty sentinel: 0 is a real id, and `random()` treated a table
+  whose single row had id 0 as empty.
+- **Approximate statistics are scaled by the table they describe.**
+  `_approx_most_common` took `reltuples` from a hard-coded `public.nf_fields`
+  while taking frequencies from the real table, so on every other table the
+  estimate was that table's frequencies multiplied by an unrelated row count.
+  The array type it casts to is now built by the validated
+  `array_cast_type_sql`, which adds the dimension to the data type instead of
+  after the column declaration: appending `[]` to a collated column type gave
+  the unparseable `text COLLATE "C"[]`.
+- **`update_from_file` no longer shares log state between calls.** Its
+  `logging` default was a dictionary literal that the method wrote `logid` and
+  `aborted` into, so consecutive default calls saw each other's values and a
+  caller-supplied dictionary came back modified. The default is now `None` and
+  the mapping is copied per call.
+- **Random selection edge cases.** `random(query, pick_first=...)` returned
+  `None` rather than raising `IndexError` when nothing satisfies the query; a
+  projected value of `0`, `False`, `""` or `[]` counts as a result instead of
+  being skipped until `maxtries` ran out; a row that exists with SQL `NULL` in
+  the column a scalar projection names returns `None`, as `lucky` does, rather
+  than being mistaken for a missing id; `random_sample` raises `ValueError`
+  naming the accepted modes instead of silently returning `None` for an
+  unknown one; and a repeatable `choice` sample uses a local
+  `random.Random(seed)` rather than reseeding the process-wide generator.
+
+- **`stats_valid` is enforced, not just recorded.** Write paths cleared the
+  flag but read paths ignored it, so a count cached before a `restat=False`
+  write kept being served afterwards -- verified: a query counted at 67, then
+  every matching row changed, still answered 67. Every lookup that would serve
+  a cached answer now reports a miss while the flag is false: `quick_count`,
+  `quick_count_distinct` and `_quick_statistic`, which is what makes `count`,
+  `max`, `min` and `sum` compute the answer instead of returning a recorded
+  one. The line is whether a miss costs one bounded query or a rebuild, so
+  these are deliberately not gated: the empty-query `total`, maintained on
+  every write and so exact; the `_status` / `status` / `extra_counts`
+  inventory, which is how `refresh_stats` discovers what to recompute;
+  `_has_stats` / `_has_numstats`, which decide whether a whole statistics
+  family needs computing; and `null_counts`, whose fallback is one full count
+  *per search column*. Gating that last group made `column_counts`, `numstats`
+  and `null_counts` rebuild on every call with nothing to converge on, since
+  only `refresh_stats` restores the flag -- measured on the LMFDB, four minutes
+  of downstream suite became over forty-five. **The gap that leaves:**
+  `column_counts`, `numstats` and `null_counts` can still report a value
+  recorded before an unrefreshed write.
+  Closing it needs freshness per statistic rather than one flag per table,
+  which is a metadata format change; `refresh_stats()` is the remedy
+  meanwhile. A suffixed (`_tmp`, `_oldN`) table is not gated by the live
+  table's flag, since it carries its own caches.
+- **The flag is the database's, and it is tested in the same statement as the
+  cache.** Each gated lookup carries `AND EXISTS (SELECT 1 FROM meta_tables
+  WHERE name = %s AND stats_valid)` into the `SELECT` that reads the cached
+  row, rather than consulting the `_stats_valid` attribute a table object was
+  built with. That attribute is a copy: another process's `restat=False` write
+  moves the row and not the copy, so a second webserver process would have gone
+  on serving the counts it had cached, and a rolled-back transaction moves the
+  copy and not the row. Testing the flag in one statement and reading the cache
+  in the next would leave a window between two snapshots for a write to commit
+  in, so both readings go into one statement. `count()` on an empty query
+  likewise answers from `meta_tables.total` rather than from `self.total` --
+  a single-row metadata lookup, not a scan -- so a total another process
+  changed is the one served. `_break_stats` and `_restore_stats` now issue
+  their `UPDATE` unconditionally, since a transition skipped because the local
+  copy already said so is a transition skipped on stale information; the row
+  lock that `UPDATE` takes is also what serializes a refresh against concurrent
+  writers, a refresh now claiming the row before it rebuilds anything rather
+  than only restoring it at the end. A value a reader computes on a miss (by
+  `count`, `count_distinct`, `max`/`min`/`sum`, `random`, or a family built
+  for `column_counts`, `numstats` or `_get_values_counts`) is recorded only
+  in a transaction of its own, only if the `meta_tables` row's `xmin` is
+  unchanged since before it was computed, checked under READ COMMITTED and a
+  shared per-table advisory lock, so a slow count cannot overwrite a refresh
+  that committed while it ran. Every write takes that lock exclusively before
+  touching the table, so writers and refreshes take their locks in one order.
+  When recording is skipped, or fails for want of privileges, the call still
+  answers from what it computed, and a failed recording never rolls back a
+  caller's transaction. An explicit `add_stats` or `add_numstats` is a write:
+  it takes the lock before reading anything, and raises rather than storing
+  from a REPEATABLE READ snapshot older than the last write. An empty family
+  is recorded as a total of 0.
+- **Every replacement and bulk path makes its validity transition, in the
+  transaction that does the work.** `update_from_file` (in place or not),
+  `rewrite`, `reload`, `reload_all`, `reload_revert` and the staged swaps could
+  all change the live data while leaving `stats_valid = true`, so the new gate
+  went on serving the old counts. `_swap_in_tmp` and `reload_final_swap` now
+  take the intended state as an argument and write it with the renames:
+  true when the counts and stats arriving at the live names were rebuilt or
+  loaded for the data arriving with them, false when the old cache companions
+  are kept. A `metafile`'s own `stats_valid` can veto but not vouch: a false
+  there keeps cache files loaded alongside it invalid, and an explicit
+  `restat=True` now rebuilds loaded cache files rather than skipping the
+  refresh when both are present, replaying the statistics families the loaded
+  stats file lists. `reload_revert` invalidates (a backup carries
+  no validity bit of its own) and also recounts the total, and nothing inherits
+  the old live table's flag.
+- **`reload` returns what it prepared, and `reload_all` finalizes that.**
+  `reload_all` runs every reload before any swap, and built each deferred
+  swap's list of relations from the files in the input folder. That is not the
+  list `reload` prepared: a saving table's reload always readies *both* cache
+  companions, refreshing them when a file is missing, so a folder with no
+  `_counts.txt` produced a swap naming only the search table — stranding the
+  refreshed companions under `_tmp` and leaving the old live ones, describing
+  data that had just been replaced, paired with the new data and (once the
+  transitions above were added) marked valid. `reload` now returns a
+  `ReloadPlan` with the exact swap list, the intended `stats_valid` and the
+  resolved `ordered`, and `reload_all` passes it straight through, so
+  preparation and finalization cannot drift apart. `stats_valid` is true only
+  when both cache companions are in the list actually being swapped.
+- **Cache maintenance asks whether the row exists, not whether it may be
+  served.** `_record_count`, `_record_count_distinct` and `_record_statistic`
+  chose between `INSERT` and `UPDATE`/`DELETE` by calling the public lookups,
+  which under the new gate answer "missing" for a row that is physically there
+  -- on every invalid table, which is every table they run on. Each write left
+  a second row behind under a key the rest of the code takes to identify at
+  most one; the plainest case was a write clearing the flag and then
+  duplicating the `{}` total row it maintains. They now use private physical
+  lookups that ignore the flag. This is also the first thing ever to reach
+  `_record_count_distinct`'s update statement, which named a column `stats`
+  that has always been called `stat`; like the other recorders it now gives
+  up quietly where that update is not permitted (the webserver role may only
+  `INSERT`), so `count_distinct` still returns its answer.
+- **Bulk paths run `ANALYZE`.** A relation that has just been bulk loaded has
+  no planner statistics until autovacuum reaches it, so queries against it are
+  costed as though it were tiny. Replacement tables are analyzed while still
+  named `_tmp` -- before the swap, and outside its transaction, since the
+  catalog entry follows the relation through the rename -- which covers
+  `reload`, `rewrite`, non-inplace `update_from_file` and staged commits
+  through the one helper they share; `copy_from` analyzes the live table it
+  loaded into.
+
+- **A database operates in exactly one schema.** `PostgresDatabase` takes a
+  `schema=` argument (default `"public"`, so nothing changes for existing
+  deployments), validates it as an identifier, and pins `search_path` to it on
+  the first connection and on every replacement. Catalog inspection was
+  previously a mixture of hard-coded `'public'` and no filter at all -- 30-odd
+  queries across `pg_tables`, `pg_indexes`, `pg_class`, `pg_constraint` and
+  `information_schema` -- so with two schemas holding a relation of the same
+  name, column discovery could mix their columns, an index or constraint in
+  the other schema counted as present, `_all_tablenames` listed the name
+  twice, and a lock on the other schema's copy refused a write to this one.
+  Every one is now filtered to the selected schema, which is bound as a value
+  rather than interpolated, and the advisory lock that orders cache recording
+  against writes is keyed by the schema-qualified table name, since advisory
+  locks span schemas. The schema goes into `search_path` as one quoted
+  identifier rather than as text (a `search_path` is a comma-separated list,
+  in which a name needing quotes is parsed rather than used), `pg_temp` is
+  named after it so a temporary relation cannot shadow a real one, and
+  `current_schema()` is checked afterwards, since PostgreSQL silently ignores
+  an entry naming a schema that is missing or not accessible. *Migration:*
+  none unless you were relying on psycodict seeing relations outside `public`,
+  which it did only by accident. The schema must exist and the role needs
+  `USAGE` on it; the name `$user` is refused, PostgreSQL substituting the
+  role's name for it even when quoted.
+
+- **`resort()` rebuilds and swaps instead of renumbering in place.** It was a
+  disabled no-op (the in-place `UPDATE` of every id stalled replication and left
+  the rows in their old physical order, defeating the point of id-ordering).
+  It now dumps the table, loads it into a fresh table whose ids are assigned
+  `1..N` in sort order, and swaps it in through `reload`'s machinery -- primary
+  key, indexes, constraints, grants and counts/stats companions rebuilt,
+  `ANALYZE` run, previous table kept as an `_oldN` backup. **The ids change.**
+  A table already ordered reports nothing to do unless `force=True`.
+  Writes through psycodict wait for a running resort rather than being lost
+  in its swap, and `rewrite()` reads and applies its rows in one locked
+  transaction, so a resort cannot renumber the ids in between.
+  `reload_revert()` now marks an `id_ordered` table `out_of_order`, since the
+  restored rows' order state is not kept with the backup. An id-ordered sort
+  may end in an ascending `id` but not contain a descending one, which
+  `set_sort`, `resort` and an ordered `metafile` now refuse. If an enclosing
+  transaction rolls back (including through a failed commit, an aborted
+  `staged()` block or a lost connection), table objects stop claiming the order it undid and get
+  back their previous sort; `resort()` reads the sort and order flags from
+  `meta_tables`, and is no longer available on a staged handle.
+- **Row-level writes no longer resort.** `resort=True` on `insert_many`,
+  `update`, `copy_from` or an in-place `update_from_file` now raises and points
+  at `resort()`, so a small write cannot silently trigger a full-table rebuild;
+  `resort=False` is unaffected. `reload`, `rewrite` and a non-inplace
+  `update_from_file` still establish order as part of the replacement they were
+  already building. *Migration:* drop `resort=True` from row-level calls and
+  call `table.resort()` in a maintenance window instead.
+- **`finalize_changes()` is removed.** It was a documented public no-op; the
+  supported write methods already leave `total`, the order flag and
+  `stats_valid` correct when they return.
+- **`resort=False` no longer suppresses the order bookkeeping.** Whether an
+  update can move the id order is now decided from the file's columns rather
+  than from the `resort` option, so an `update_from_file` or `rewrite` that
+  touches a sort column marks the table `out_of_order` even when it was told
+  not to rebuild — on the in-place path, on the replacement path, and through a
+  staged commit. Previously such a write could leave `out_of_order = false`
+  standing, an assertion search code is allowed to act on by replacing
+  `ORDER BY <sort>` with `ORDER BY id`. *Migration:* none; run `resort()` on
+  tables the audit below reports as `MISMATCH`.
+- **A reload that assigns or renumbers ids does not trust loaded cache
+  files.** A `countsfile`/`statsfile` pair was exported for the old ids, so a
+  cached count of a query on `id` described other rows once `resort` (or a
+  search file without ids) renumbered them. Such a reload now leaves
+  `stats_valid` false unless `restat` rebuilds the caches; a reload that is
+  handed cache files it will not load says so rather than dropping them
+  silently. `resort()` renumbers too, so on a table without `saving`, where
+  nothing rebuilds the caches, it ends invalid. *Migration:* run
+  `refresh_stats()` after a `resort()` on such a table.
+- **A `metafile` claiming to be ordered must install a sort.** `reload` now
+  refuses one carrying `id_ordered = true`, `out_of_order = false` and no
+  sort: there is nothing for ascending `id` to follow, so the flags assert an
+  invariant that cannot hold. Previously the rows were numbered by the sort
+  the file was *replacing* and the table went live in exactly the state the
+  audit reports as an error. The check runs before anything is rebuilt or
+  swapped, so a rejected reload leaves the live table untouched. *Migration:*
+  give such a metafile a sort, or let it record `out_of_order = true`.
+- **`scripts/audit_id_order.py`**, a read-only check that streams each
+  `id_ordered` table in sort order and reports whether its ids actually
+  increase, since the flag can drift. Each table is audited in a read
+  transaction of its own, so one table's error does not poison the rest of the
+  run, and `id_ordered` with no configured sort is reported as an error rather
+  than trivially passing.
+
 ### Release candidates
 
 1.0.0 is published as a sequence of release candidates first. `pip` ignores
