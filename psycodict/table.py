@@ -11,18 +11,20 @@ table's schema -- columns, indexes, constraints and the corresponding
 lives in the subclass :class:`~psycodict.searchtable.PostgresSearchTable`,
 which is what ``db.<tablename>`` actually returns.
 """
-import csv
+import json
 import os
 import tempfile
 import time
 import re
 from bisect import bisect
+from collections import namedtuple
+from contextlib import contextmanager
 from functools import partial
 
 from psycopg.sql import SQL, Identifier, Placeholder, Literal
 
 from .encoding import Json, check_copy_sep, copy_dumps
-from .base import PostgresBase, _meta_table_name
+from .base import PostgresBase, _meta_table_name, _read_copy_rows, export_format_line
 from .utils import DelayCommit, IdentifierWrapper, LockError
 from .base import (
     _meta_cols_types_jsonb_idx,
@@ -55,6 +57,17 @@ assert _operator_classes and _valid_storage_params
 ##################################################################
 # counts and stats columns and their types                       #
 ##################################################################
+
+# What a reload prepared, and therefore what its final swap must do: the exact
+# base names whose _tmp copies are to be renamed into place, whether the counts
+# and stats arriving with them describe the data arriving with them, and whether
+# the ids were successfully resorted.  Returned by ``PostgresTable.reload`` so
+# that a deferred swap (``PostgresDatabase.reload_all``) finalizes what was
+# prepared rather than re-deriving it from the arguments -- the two drifted
+# apart, and a swap list assembled from the input filenames could leave a
+# refreshed cache companion stranded under _tmp while marking the table valid.
+ReloadPlan = namedtuple("ReloadPlan", ["tables", "stats_valid", "ordered"])
+
 
 _counts_cols = ("cols", "values", "count", "extra", "split")
 _counts_types = dict(zip(_counts_cols, ("jsonb", "jsonb", "bigint", "boolean", "boolean")))
@@ -328,7 +341,10 @@ class PostgresTable(PostgresBase):
         """
         Determine the tablespace hosting this table (which is then used for indexes and constraints)
         """
-        cur = self._execute(SQL("SELECT tablespace FROM pg_tables WHERE tablename=%s"), [self.search_table])
+        cur = self._execute(
+            SQL("SELECT tablespace FROM pg_tables WHERE schemaname = %s AND tablename = %s"),
+            [self._db.schema, self.search_table],
+        )
         return cur.fetchone()[0]
 
     def _create_index_statement(self, name, table, type, columns, modifiers, storage_params, whereclause=None):
@@ -1172,37 +1188,99 @@ class PostgresTable(PostgresBase):
                 print(locktype + " " * (typelen - len(locktype)) + str(pid))
             raise LockError("Table is locked.  Please resolve the lock by killing the above processes and try again")
 
+    @contextmanager
+    def _writing(self, silence=None):
+        """
+        A ``DelayCommit`` for a change to the live table, whose first statement
+        takes :meth:`_lock_stats_recorders`.
+
+        The lock order is: that lock before the transaction's first access to
+        the live search table, its ``meta_tables`` row or its cache relations.
+        A write that locked the table first (dropping its primary key, say)
+        and then waited for the stats lock would deadlock against a refresh
+        holding the stats lock and waiting to read the table.
+        """
+        with DelayCommit(self, silence=silence):
+            self._lock_stats_recorders(self.search_table)
+            yield
+
+    def _set_stats_valid(self, valid):
+        """
+        Write this table's ``stats_valid`` flag, unconditionally.
+
+        The ``UPDATE`` is issued whatever ``self._stats_valid`` says, and that
+        is the point of the method.  The attribute is a copy taken when this
+        object was built: another process's refresh or ``restat=False`` write
+        moves the row without moving the copy, and a rolled-back transaction
+        moves the copy without moving the row, so a transition skipped because
+        "it is already in that state" is a transition skipped on the strength
+        of a value that may be describing neither the database nor the present.
+
+        Issuing it always is also what serializes refreshes against writers:
+        the ``UPDATE`` takes a row lock on this table's ``meta_tables`` row
+        that is held to the end of the transaction, so a writer and a refresh
+        that overlap are ordered by it rather than racing (see
+        :meth:`PostgresStatsTable.refresh_stats`).  Like every write of the
+        row it takes :meth:`_lock_stats_recorders` first, so that a reader
+        cannot record a value it computed earlier while this transaction is
+        open.
+
+        INPUT:
+
+        - ``valid`` -- whether the cached counts and statistics agree with the
+          live data.
+        """
+        updater = SQL("UPDATE meta_tables SET stats_valid = %s WHERE name = %s")
+        self._write_meta_row(self.search_table, updater, [valid, self.search_table], silent=True)
+        self._stats_valid = valid
+
     def _break_stats(self):
         """
         This function should be called when the statistics are invalidated by an insertion or update.
         """
-        if self._stats_valid:
-            # Only need to interact with database in this case.
-            updater = SQL("UPDATE meta_tables SET stats_valid = false WHERE name = %s")
-            self._execute(updater, [self.search_table], silent=True)
-            self._stats_valid = False
+        self._set_stats_valid(False)
+
+    def _restore_stats(self):
+        """
+        Record that the cached counts and statistics agree with the live data.
+
+        The counterpart of :meth:`_break_stats`, and the only way the flag goes
+        back to true.  Call it from inside the transaction that rebuilt or
+        loaded the caches, so that a failure part-way through leaves the table
+        marked invalid rather than claiming a cache it does not have.
+        """
+        self._set_stats_valid(True)
 
     def _break_order(self):
         """
         This function should be called when the id ordering is invalidated by an insertion or update.
-        """
-        if not self._out_of_order:
-            # Only need to interact with database in this case.
-            updater = SQL("UPDATE meta_tables SET out_of_order = true WHERE name = %s")
-            self._execute(updater, [self.search_table], silent=True)
-            self._out_of_order = True
 
-    def finalize_changes(self):
+        Writes even when the cached flag is already set: a failed write that
+        called this before its transaction rolled back leaves the cache
+        claiming a flag the database does not have.
         """
-        Intended to finish off a batch of data changes by updating the
-        cached total, refreshing statistics targets, and re-sorting by id.
-        Currently a placeholder that does nothing.
+        updater = SQL("UPDATE meta_tables SET out_of_order = true WHERE name = %s")
+        self._write_meta_row(self.search_table, updater, [self.search_table], silent=True)
+        self._out_of_order = True
+
+    def _forbid_row_level_resort(self, resort, method):
         """
-        # TODO
-        # Update stats.total
-        # Refresh stats targets
-        # Sort and set self._out_of_order
-        pass
+        Reject ``resort=True`` on a row-level write.
+
+        A small write must not silently trigger a full dump-and-rebuild of the
+        table: ``resort()`` rebuilds and swaps, which on a large table is an
+        expensive, disk-hungry, ID-renumbering operation, not a step of an
+        ``update`` or an ``insert_many``.  ``resort=False`` (the default) is
+        fine; ``resort=True`` points the caller at the explicit method.
+        """
+        if resort:
+            raise ValueError(
+                "%s no longer resorts as part of the write: %s.resort() is now "
+                "an explicit full-table rebuild that renumbers ids and needs "
+                "temporary disk space, so it must be called deliberately.  "
+                "Finish the write, then call table.resort() in a maintenance "
+                "window." % (method, "table")
+            )
 
     def _forbid_reindex_false(self, reindex, inplace):
         """
@@ -1226,7 +1304,7 @@ class PostgresTable(PostgresBase):
         # Keyword-only so that old positional calls (which had reindex fifth,
         # before restat) fail loudly instead of silently binding to restat.
         *,
-        resort=True,
+        resort=None,
         restat=True,
         tostr_func=None,
         datafile=None,
@@ -1248,11 +1326,22 @@ class PostgresTable(PostgresBase):
         which edits rows on the live table instead).  All arguments other than
         ``func`` and ``query`` must be passed by keyword.
 
+        The rows are read and the file applied by id in one transaction that
+        holds psycodict's writer lock, so other writes through psycodict (a
+        ``resort()`` renumbering the ids, say) wait for the whole rewrite.
+
         INPUT:
 
         - ``func`` -- a function that takes a record (dictionary) as input and returns the modified record
         - ``query`` -- a query dictionary; only rows satisfying this query will be changed
-        - ``resort`` -- whether to resort the table after running the rewrite
+        - ``resort`` -- whether to resort the table after running the rewrite.
+            Defaults to resorting a non-inplace (replacement) rewrite and not an
+            in-place one; ``resort=True`` on an in-place rewrite raises, since
+            the in-place path cannot resort (call ``resort()`` afterward).
+            ``func`` may return anything, and the dump covers every search
+            column, so a rewrite that is not resorted always leaves the table
+            marked ``out_of_order``; there is no way to tell that it did not
+            move a sort key.
         - ``restat`` -- whether to recompute statistics after running the rewrite
         - ``tostr_func`` -- a function to be used when writing data to the temp file
             defaults to copy_dumps from encoding
@@ -1274,6 +1363,15 @@ class PostgresTable(PostgresBase):
         """
         # Fail before the expensive dump below rather than deep inside update_from_file
         self._forbid_reindex_false(kwds.get("reindex"), kwds.get("inplace"))
+        if resort is None:
+            # Default: resort on the non-inplace (replacement) path, as before;
+            # an in-place rewrite edits rows on the live table and cannot
+            # resort, so do not ask it to.
+            resort = not kwds.get("inplace", False)
+        elif kwds.get("inplace"):
+            # update_from_file would reject this too, but only after func has
+            # been run over every row and the result dumped to disk.
+            self._forbid_row_level_resort(resort, "rewrite with inplace=True")
         sep = kwds.get("sep", "|")
         # An unusable separator would otherwise be rejected only by COPY itself,
         # after func has already been run over every row of the table.
@@ -1302,40 +1400,46 @@ class PostgresTable(PostgresBase):
             datafile = open(datafile, "w")
         start = time.time()
         count = 0
-        tot = self.count(query)
         try:
-            with datafile:
-                # write headers
-                datafile.write(sep.join(data_cols) + "\n")
-                datafile.write(
-                    sep.join(self.col_type.get(col) for col in data_cols)
-                    + "\n\n"
-                )
-
-                for rec in self.search(query, projection=projection, sort=[]):
-                    processed = func(rec)
+            # The file names rows by id, so it must be read and applied with
+            # no write in between: a resort committed meanwhile would renumber
+            # the ids and the file would update other rows.
+            with self._writing(silence=True):
+                tot = self.count(query)
+                with datafile:
+                    # write headers, including the export-format marker so this
+                    # file reads the same way copy_to's do
+                    datafile.write(export_format_line() + "\n")
+                    datafile.write(sep.join(data_cols) + "\n")
                     datafile.write(
-                        sep.join(
-                            tostr_func(processed.get(col), self.col_type[col])
-                            for col in data_cols
-                        )
-                        + "\n"
+                        sep.join(self.col_type.get(col) for col in data_cols)
+                        + "\n\n"
                     )
-                    count += 1
-                    if (count % progress_count) == 0:
-                        print(
-                            "%d of %d records (%.1f percent) dumped in %.3f secs"
-                            % (count, tot, 100.0 * count / tot, time.time() - start)
+
+                    for rec in self.search(query, projection=projection, sort=[]):
+                        processed = func(rec)
+                        datafile.write(
+                            sep.join(
+                                tostr_func(processed.get(col), self.col_type[col])
+                                for col in data_cols
+                            )
+                            + "\n"
                         )
-            print("All records dumped in %.3f secs" % (time.time() - start))
-            self.update_from_file(
-                datafile.name,
-                label_col="id",
-                resort=resort,
-                restat=restat,
-                logging=dict(operation="rewrite", query=query, projection=projection),
-                **kwds
-            )
+                        count += 1
+                        if (count % progress_count) == 0:
+                            print(
+                                "%d of %d records (%.1f percent) dumped in %.3f secs"
+                                % (count, tot, 100.0 * count / tot, time.time() - start)
+                            )
+                print("All records dumped in %.3f secs" % (time.time() - start))
+                self.update_from_file(
+                    datafile.name,
+                    label_col="id",
+                    resort=resort,
+                    restat=restat,
+                    logging=dict(operation="rewrite", query=query, projection=projection),
+                    **kwds
+                )
         finally:
             os.unlink(datafile.name)
 
@@ -1350,7 +1454,7 @@ class PostgresTable(PostgresBase):
         resort=None,
         reindex=None,
         restat=True,
-        logging={"operation":"file_update"},
+        logging=None,
         **kwds
     ):
         """
@@ -1370,13 +1474,21 @@ class PostgresTable(PostgresBase):
         - ``datafile`` -- a file with header lines (unlike ``reload``, does not need to include all columns) and rows containing data to be updated.
         - ``label_col`` -- a column specifying which row(s) of the table should be updated corresponding to each row of the input file.  This will usually be the label for the table, in which case it can be omitted.
         - ``inplace`` -- whether to do the update in place.  If set, the operation cannot be undone with ``reload_revert``.
-        - ``resort`` -- whether this table should be resorted after updating (default is to resort when the sort columns intersect the updated columns)
+        - ``resort`` -- whether the replacement table should be built with its ids renumbered in sort order (default is to renumber when the updated columns intersect the sort columns).  Only the replacement path can do this, so ``resort=True`` with ``inplace`` raises.  ``resort=False`` says not to renumber, not that the sort was left alone: an update that touches a sort column marks the table ``out_of_order`` either way, so that ``resort()`` can put it right later.
         - ``reindex`` -- only meaningful when ``inplace`` is set: whether to drop the indexes touching the updated columns before the update and recreate them afterward, which is faster when many rows change (by default this is done when more than 1000 rows are updated).  Without ``inplace``, all indexes are necessarily recreated on the replacement table, so ``reindex=True`` is redundant and ``reindex=False`` raises an error.
         - ``restat`` -- whether to recompute stats for the table
-        - ``logging`` -- a dictionary of keyword arguments for _log_db_change
+        - ``logging`` -- a dictionary of keyword arguments for _log_db_change.
+          A copy is taken, so the caller's dictionary is not modified and two
+          calls sharing one dictionary do not see each other's ``logid``.
         - ``kwds`` -- passed on to the ``COPY`` command.  Cannot include "columns".
         """
         self._forbid_reindex_false(reindex, inplace)
+        if inplace:
+            # The in-place path edits the live table's rows; it cannot resort
+            # without an expensive rebuild, so like the other row-level writes
+            # it points at resort().  A non-inplace update swaps in a new table
+            # and may establish order as part of building it.
+            self._forbid_row_level_resort(resort, "update_from_file with inplace=True")
         if not inplace:
             # The non-inplace update clones the search table to a _tmp copy
             # and rebuilds its indexes with _tmp names, just like reload, so
@@ -1384,8 +1496,12 @@ class PostgresTable(PostgresBase):
             # The counts and stats tables are not checked: this method
             # deliberately reuses their _tmp versions when they exist.
             self._check_tmp_leftovers([self.search_table])
-        logid = self._check_locks(logging["operation"], datafile=datafile)
-        logging["aborted"] = True
+        # Copied rather than used directly: this dictionary is mutated below,
+        # and the default used to be a shared literal, so consecutive default
+        # calls carried the previous call's logid and aborted flag.
+        log_data = {"operation": "file_update"} if logging is None else dict(logging)
+        logid = self._check_locks(log_data["operation"], datafile=datafile)
+        log_data["aborted"] = True
         try:
             sep = kwds.get("sep", "|")
             print("Updating %s from %s..." % (self.search_table, datafile))
@@ -1409,8 +1525,16 @@ class PostgresTable(PostgresBase):
                     for line in F:
                         rowcount += 1
                     reindex = rowcount > 1000
+            # Two separate facts, which one variable used to conflate.  Whether
+            # the input can change the id ordering is a property of the file;
+            # whether to rebuild the table in sort order is the caller's
+            # choice.  Deriving the first from the second made resort=False
+            # mean "the sort was not touched" as well as "do not rebuild", so
+            # a write that reordered the table left out_of_order = false
+            # behind -- an assertion search code is allowed to act on.
+            sort_changed = bool(set(columns[1:]).intersection(self._sort_keys))
             if resort is None:
-                resort = bool(set(columns[1:]).intersection(self._sort_keys))
+                resort = sort_changed
             # Create a temp table to hold the data
             tmp_table = "tmp_update_from_file"
 
@@ -1418,7 +1542,7 @@ class PostgresTable(PostgresBase):
                 dropper = SQL("DROP TABLE {0}").format(Identifier(tmp_table))
                 self._execute(dropper)
 
-            with DelayCommit(self, silence=True):
+            with self._writing(silence=True):
                 if self._table_exists(tmp_table):
                     drop_tmp()
                 self._create_table(tmp_table,
@@ -1464,6 +1588,30 @@ class PostgresTable(PostgresBase):
                         Identifier(tmp_table),
                         Identifier(self.search_table),
                         Identifier(label_col)))
+                # The rows this table serves have changed, whatever happens to
+                # the caches below, so say so now: the invalidation rides the
+                # same transaction as the change, and a refresh that overlaps
+                # this one is serialized against it by the row lock this takes
+                # (see PostgresStatsTable.refresh_stats).  If the caches are
+                # rebuilt or replaced further down, the flag goes back to true
+                # there, in this transaction, once they have been.
+                self._break_stats()
+                # Renumber into sort order before the keys are rebuilt: on the
+                # non-inplace path the renumber replaces the _tmp table, so it
+                # must run while that table has no primary key or indexes.  The
+                # in-place path cannot renumber (resort=True was rejected up
+                # front).  Whenever the rows are not renumbered and the file
+                # could have moved a sort key, the ordering is recorded as
+                # broken instead -- including on the non-inplace path, where
+                # the flag set here survives the swap below, which only ever
+                # clears it via _set_ordered.
+                if not inplace and self._id_ordered and resort:
+                    self._generate_sorted_ids(suffix=suffix)
+                    ordered = True
+                else:
+                    ordered = False
+                    if sort_changed:
+                        self._break_order()
                 if reindex and inplace:
                     # also restores constraints
                     self.restore_indexes(columns[1:])
@@ -1472,10 +1620,6 @@ class PostgresTable(PostgresBase):
                     self.restore_indexes(suffix=suffix)
                     # We also need to recreate the primary key
                     self.restore_pkeys(suffix=suffix)
-                if self._id_ordered and resort:
-                    ordered = self.resort(suffix=suffix)
-                else:
-                    ordered = False
                 if restat and self.stats.saving:
                     if not inplace:
                         for table in [self.stats.counts, self.stats.stats]:
@@ -1491,7 +1635,13 @@ class PostgresTable(PostgresBase):
                     # and the _tmp tables are left orphaned.  reload builds its
                     # swap list the same way.
                     tables = [self.search_table]
-                    if restat and self.stats.saving:
+                    # The same condition decides both what is swapped in and
+                    # what the swap leaves true: with it, the counts and stats
+                    # arriving at the live names were rebuilt from the _tmp
+                    # data just above; without it, the live counts and stats
+                    # are the old ones and the data underneath them is new.
+                    swapped_caches = bool(restat and self.stats.saving)
+                    if swapped_caches:
                         tables += [self.stats.counts, self.stats.stats]
                     if self.stats.counts in tables:
                         # _clone built the _tmp counts table with a bare LIKE,
@@ -1500,16 +1650,16 @@ class PostgresTable(PostgresBase):
                         # table keeps them (otherwise cached-count lookups
                         # degrade to sequential scans).  reload does the same.
                         self._create_counts_indexes(suffix=suffix)
-                    self._swap_in_tmp(tables)
+                    self._swap_in_tmp(tables, stats_valid=swapped_caches)
                     if ordered:
                         self._set_ordered()
                 # Delete the temporary table used to load the data
                 drop_tmp()
-                logging["logid"] = logid
-                logging["aborted"] = False
+                log_data["logid"] = logid
+                log_data["aborted"] = False
                 print("Updated %s in %.3f secs" % (self.search_table, time.time() - now))
         finally:
-            self._log_db_change(**logging)
+            self._log_db_change(**log_data)
 
     def delete(self, query, restat=True):
         """
@@ -1524,7 +1674,7 @@ class PostgresTable(PostgresBase):
         aborted = True
         nrows = -1
         try:
-            with DelayCommit(self, silence=True):
+            with self._writing(silence=True):
                 qstr, values = self._parse_dict(query)
                 if qstr is None:
                     qstr = SQL("")
@@ -1553,10 +1703,11 @@ class PostgresTable(PostgresBase):
         - ``resort`` -- whether to resort the table afterward
         - ``restat`` -- whether to recompute statistics afterward
         """
+        self._forbid_row_level_resort(resort, "update")
         logid = self._check_locks("update")
         aborted = True
         try:
-            with DelayCommit(self):
+            with self._writing():
                 qstr, values = self._parse_dict(query)
                 if qstr is None:
                     qstr = SQL("")
@@ -1577,8 +1728,6 @@ class PostgresTable(PostgresBase):
                 self._execute(updater, change_values + values)
                 self._break_order()
                 self._break_stats()
-                if resort:
-                    self.resort()
                 if restat and self.stats.saving:
                     self.stats.refresh_stats(total=False)
             aborted = False
@@ -1621,7 +1770,7 @@ class PostgresTable(PostgresBase):
                 if col not in self.search_cols:
                     raise ValueError("%s is not a column of %s" % (col, self.search_table))
             cases = [(self.search_table, search_data)]
-            with DelayCommit(self, silence=True):
+            with self._writing(silence=True):
                 # We have to split this command into a SELECT and an INSERT statement
                 # rather than using postgres' INSERT INTO ... ON CONFLICT statement
                 # because we have to take different additional steps depending on whether
@@ -1655,7 +1804,7 @@ class PostgresTable(PostgresBase):
                         dvalues.append(row_id)
                         val["operation"] = "UPDATE"
                         val["record"] = self._execute(updater, dvalues)
-                    if not self._out_of_order and any(key in self._sort_keys for key in data):
+                    if any(key in self._sort_keys for key in data):
                         self._break_order()
 
                 else:  # insertion
@@ -1704,6 +1853,7 @@ class PostgresTable(PostgresBase):
         If the search table has an id, the dictionaries will be updated with the ids of the inserted records,
         though note that those ids will change if the ids are resorted.
         """
+        self._forbid_row_level_resort(resort, "insert_many")
         logid = self._check_locks("insert_many")
         aborted = True
         search_data = []
@@ -1721,7 +1871,7 @@ class PostgresTable(PostgresBase):
             # detail that must not leak into them.
             search_data = [dict(D) for D in data]
             search_cols = set(data[0])
-            with DelayCommit(self):
+            with self._writing():
                 jsonb_cols = [col for col, typ in self.col_type.items() if typ == "jsonb"]
                 for i, SD in enumerate(search_data):
                     if set(SD) != search_cols:
@@ -1751,8 +1901,6 @@ class PostgresTable(PostgresBase):
                 )
                 self._break_order()
                 self._break_stats()
-                if resort:
-                    self.resort()
                 if reindex:
                     self.restore_pkeys()
                     self.restore_indexes(search_cols)
@@ -1763,77 +1911,226 @@ class PostgresTable(PostgresBase):
         finally:
             self._log_db_change("insert_many", aborted=aborted, logid=logid, nrows=len(search_data))
 
-    def resort(self, suffix="", sort=None):
+    @staticmethod
+    def _require_id_orderable(sort):
         """
-        Restores the sort order on the id column.
-        The id sequence might have gaps after resorting.
-        See: https://www.postgresql.org/docs/current/functions-sequence.html
+        Raise a ValueError if ascending ``id`` cannot follow ``sort``.
+
+        A rebuild hands out ascending ids in sort order, so a descending
+        ``id`` term would be contradicted by the very ids it assigns.
+        """
+        for term in sort or []:
+            if not isinstance(term, str) and term[0] == "id" and term[1] == -1:
+                raise ValueError(
+                    "Sort %s has a descending id term, which ascending ids cannot "
+                    "follow; it cannot be id_ordered" % (sort,)
+                )
+
+    def _generate_sorted_ids(self, suffix="", sort=None):
+        """
+        Rebuild ``{search}{suffix}`` so that ascending ``id`` follows the
+        intended sort, laying the rows out on disk in that order too.
+
+        This is a physical rebuild, not an in-place ``UPDATE`` of every id: the
+        rows are copied into a fresh table in sort order, with ids drawn in
+        that order from a new sequence, and that table replaces the original.
+        So the on-disk order matches the id order -- the point of id-ordering,
+        which an in-place renumber does not achieve -- and there is no table
+        bloat or replication stall from rewriting every row.
+
+        Must run *before* the primary key and indexes are (re)built on the
+        ``{suffix}`` table, since it drops and recreates that table.  It is the
+        internal step reload and non-inplace update_from_file use; the public
+        entry point is :meth:`resort`.
 
         INPUT:
 
-        - ``suffix`` -- a string such as "_tmp" or "_old1" to be appended to the names in the command.
-        - ``sort`` -- -- a list, either of strings (which are interpreted as column names
-            in the ascending direction) or of pairs (column name, 1 or -1).
-            If None, will use ``self._sort_orig``.
+        - ``suffix`` -- names the relation to rebuild, ``{search}{suffix}``.
+        - ``sort`` -- the sort to number the rows by, in the form ``set_sort``
+          takes.  Defaults to this table's configured sort.  A reload that
+          installs a metafile passes the sort *that file* will install: ids
+          assigned by the sort being replaced would not describe the sort the
+          table ends up with, and the reload would then mark it ordered.
+
+        The relation being rebuilt is not necessarily described by this table
+        object.  Under ``reload(adjust_schema=True)`` the ``_tmp`` relation is
+        built from the data file's header, so it may have gained or lost
+        columns relative to ``self.search_cols``; its own columns are read
+        from the catalog rather than assumed, and everything is checked before
+        the first destructive statement.
         """
-
-        print("resorting disabled")
-        # resorting without a reload makes replication stall
-        # and doesn't store data correctly on disk
-        # Given that our tables are readonly, we should just dump sorted and reload
-        return None
-        search_table = Identifier(self.search_table + suffix)
-        # Transient: created and dropped inside this transaction, and named
-        # nowhere else, so these are shortened rather than left to the server.
-        tmp_table = Identifier(derived_identifier(self.search_table + suffix, "_sorter"))
-        tmp_seq = Identifier(
-            derived_identifier(self.search_table + suffix, "_sorter_newid_seq")
+        target = self.search_table + suffix
+        sort = self._sort_orig if sort is None else sort
+        if not sort:
+            raise ValueError(
+                "Cannot resort %s: it has no configured sort" % (self.search_table,)
+            )
+        self._require_id_orderable(sort)
+        order = self._sort_str(sort)
+        cols, _, has_id = self._column_types(target)
+        if not has_id:
+            raise ValueError(
+                "Cannot resort %s: it has no id column to renumber "
+                "(does the relation exist?)" % (target,)
+            )
+        if not cols:
+            raise ValueError(
+                "Cannot resort %s: it has no columns besides id, so there is "
+                "nothing to sort it by" % (target,)
+            )
+        # cols omits id (it is renumbered, not copied), but id may be sorted on
+        missing = sorted(
+            {col if isinstance(col, str) else col[0] for col in sort}.difference(
+                list(cols) + ["id"]
+            )
         )
-        sort_order = self._sort if sort is None else self._sort_str(sort)
-        if sort_order is None:
-            print("resort failed, no sort order given")
-            return False
-        logid = self._check_locks("resort", suffix=suffix)
-        aborted = True
+        if missing:
+            # Checked here, before anything is dropped, so that a data file
+            # and a metafile that disagree about the schema leave the
+            # relation as it was rather than half rebuilt.
+            raise ValueError(
+                "Cannot resort %s by %s: the relation has no column%s %s.  The "
+                "imported schema and the sort being installed do not agree."
+                % (
+                    target,
+                    sort,
+                    "" if len(missing) == 1 else "s",
+                    ", ".join(missing),
+                )
+            )
+        # Transient, named nowhere else, so shortened to fit rather than left
+        # for the server to truncate.
+        resorting = derived_identifier(target, "_resort")
+        seq = derived_identifier(target, "_resort_seq")
+        target_cols = SQL(", ").join(Identifier(c) for c in cols)
+        # A fresh table with the same columns and storage but no indexes.
+        self._clone(target, resorting)
         try:
-            with DelayCommit(self, silence=True):
-                if (self._id_ordered and self._out_of_order) or suffix:
-                    now = time.time()
-                    # we will use a temporary table to avoid ACCESS EXCLUSIVE lock
-                    self._execute(SQL(
-                        "CREATE TEMP SEQUENCE {0} MINVALUE 0 START 0 CACHE 10000"
-                    ).format(tmp_seq))
+            self._execute(
+                SQL("CREATE TEMP SEQUENCE {0} MINVALUE 1 START 1 CACHE 10000").format(
+                    Identifier(seq)
+                )
+            )
+            # nextval is evaluated as rows leave the sort, so the ids run
+            # 1..N in sort order, and the INSERT lays them down in that order.
+            self._execute(
+                SQL(
+                    "INSERT INTO {0} (id, {1}) "
+                    "SELECT nextval({2}), {1} FROM {3} ORDER BY {4}, id"
+                ).format(
+                    Identifier(resorting),
+                    target_cols,
+                    Literal(seq),
+                    Identifier(target),
+                    order,
+                )
+            )
+            self._execute(SQL("DROP SEQUENCE {0}").format(Identifier(seq)))
+            self._execute(SQL("DROP TABLE {0}").format(Identifier(target)))
+            self._execute(
+                SQL("ALTER TABLE {0} RENAME TO {1}").format(
+                    Identifier(resorting), Identifier(target)
+                )
+            )
+        except Exception:
+            # Leave no half-built _resort table behind for the next attempt's
+            # _clone to trip over.
+            self._execute(
+                SQL("DROP TABLE IF EXISTS {0}").format(Identifier(resorting))
+            )
+            raise
 
-                    id_type = column_type_sql(self.col_type["id"])
-                    self._execute(SQL(
-                        "CREATE TEMP TABLE {0} (oldid {2}, newid {3} NOT NULL DEFAULT nextval('{1}')) ON COMMIT DROP"
-                    ).format(tmp_table, tmp_seq, id_type, id_type))
+    def resort(self, force=False):
+        """
+        Rebuild the table so that ascending ``id`` matches the configured
+        sort, and lay the rows out on disk in that order.
 
-                    self._execute(SQL(
-                        "ALTER SEQUENCE {0} OWNED BY {1}.newid"
-                    ).format(tmp_seq, tmp_table))
+        This is an explicit, potentially expensive full-table operation, not a
+        step of an ordinary write.  The table is dumped, loaded into a fresh
+        table whose ids are assigned 1..N in sort order, and swapped into
+        place, reusing :meth:`reload`'s machinery: the primary key, indexes,
+        constraints, grant policy and counts/stats companions are rebuilt,
+        ``ANALYZE`` is run, and the previous table is kept as an ``_oldN``
+        backup so the operation can be reverted with ``reload_revert``.
 
-                    self._execute(SQL(
-                        "INSERT INTO {0} "
-                        "SELECT id as oldid FROM {1} ORDER BY {2}"
-                    ).format(tmp_table, search_table, sort_order))
-                    self.drop_pkeys(suffix=suffix)
-                    self._execute(SQL(
-                        "UPDATE {0} SET id = {1}.newid "
-                        "FROM {1} WHERE {0}.id = {1}.oldid"
-                    ).format(search_table, tmp_table))
-                    self.restore_pkeys(suffix=suffix)
-                    if not suffix:
-                        self._set_ordered()
-                    print("Resorted %s in %.3f secs" % (self.search_table, time.time() - now))
-                elif self._id_ordered and not self._out_of_order:
-                    print(f"Table {self.search_table} already sorted")
-                else:  # not self._id_ordered
-                    print("Data does not have an id column to be sorted")
+        **The ids change.**  Anything outside psycodict that stored these ids
+        as durable identifiers must be updated.  The export and the swap run
+        in one transaction holding the lock psycodict's writers take first,
+        so writes through psycodict wait for the resort rather than being
+        lost in the swap; raw SQL writes are not held out.  The operation needs temporary
+        disk space for the replacement table, its indexes, the dump file and
+        the backup.
+
+        Cached answers to queries on ``id`` describe the old numbering, so the
+        table ends invalid unless the caches are rebuilt, which the replacement
+        path does only with ``saving`` on.  On a table that does not save
+        statistics, run ``refresh_stats()`` afterwards to serve cached counts
+        again.
+
+        INPUT:
+
+        - ``force`` -- rebuild even when the table is already marked ordered
+          (``id_ordered`` and not ``out_of_order``).  By default that case
+          reports that there is nothing to do and returns without work.
+
+        OUTPUT:
+
+        ``True`` if the table was rebuilt, ``False`` if it was already ordered
+        and ``force`` was not set.
+        """
+        logid = None
+        aborted = True
+        datafile = tempfile.NamedTemporaryFile("w", delete=False)
+        datafile.close()
+        try:
+            # One transaction from before the export to after the swap,
+            # holding the lock every library writer takes first: a write
+            # committed after the export would otherwise vanish in the swap.
+            # Raw SQL writes bypass it, as they bypass _check_locks.
+            with self._writing(silence=True):
+                # The stored sort and flags, since a rolled-back transaction
+                # can leave the cached ones describing an order the table does
+                # not have.
+                self._db._on_rollback(
+                    partial(self._restore_sort, self._sort_orig, self._id_ordered)
+                )
+                sort, self._id_ordered, self._out_of_order = self._execute(
+                    SQL("SELECT sort, id_ordered, out_of_order FROM meta_tables WHERE name = %s"),
+                    [self.search_table],
+                    silent=True,
+                ).fetchone()
+                self._set_sort(sort)
+                if not self._id_ordered:
+                    raise ValueError(
+                        "%s is not id_ordered; call set_sort() to give it a sort before "
+                        "resorting" % (self.search_table,)
+                    )
+                if self._sort is None:
+                    raise ValueError(
+                        "%s has no configured sort to order by" % (self.search_table,)
+                    )
+                if not self._out_of_order and not force:
+                    print(
+                        "%s is already ordered; pass force=True to rebuild anyway"
+                        % (self.search_table,)
+                    )
+                    return False
+                logid = self._check_locks("resort")
+                # Dumped without ids, then reloaded: reload clones a fresh
+                # table, loads the rows, calls _generate_sorted_ids to renumber
+                # them in sort order, and swaps -- so grants, indexes, the
+                # backup and ANALYZE all come from the one replacement path
+                # rather than being duplicated here.
+                now = time.time()
+                self.copy_to(datafile.name, include_id=False)
+                self.reload(datafile.name, resort=True, final_swap=True)
+            print("Resorted %s in %.3f secs" % (self.search_table, time.time() - now))
             aborted = False
             return True
         finally:
-            self._log_db_change("resort", logid=logid, aborted=aborted, sort_order=sort_order)
+            os.unlink(datafile.name)
+            if logid is not None:
+                self._log_db_change("resort", logid=logid, aborted=aborted)
 
     def _set_ordered(self):
         """
@@ -1841,14 +2138,18 @@ class PostgresTable(PostgresBase):
         """
         with DelayCommit(self, silence=True):
             updater = SQL("UPDATE meta_tables SET (id_ordered, out_of_order) = (%s, %s) WHERE name = %s")
-            self._execute(updater, [True, False, self.search_table])
+            self._write_meta_row(self.search_table, updater, [True, False, self.search_table])
             self._id_ordered = True
             self._out_of_order = False
+            # Conservative rather than restoring: out_of_order only costs an
+            # explicit ORDER BY, and resort() rereads the stored flags.
+            self._db._on_rollback(partial(setattr, self, "_out_of_order", True))
 
     def _write_header_lines(self, F, cols, sep="|", include_id=True):
         """
-        Writes the header lines to a file
-        (row of column names, row of column types, blank line).
+        Writes the header lines to a file (the format marker, the row of column
+        names, the row of column types and the blank line that ends the
+        header).
 
         INPUT:
 
@@ -1859,7 +2160,10 @@ class PostgresTable(PostgresBase):
         if include_id and cols and cols[0] != "id":
             cols = ["id"] + cols
         types = [self.col_type[col] for col in cols]
-        F.write("%s\n%s\n\n" % (sep.join(cols), sep.join(types)))
+        F.write(
+            "%s\n%s\n%s\n\n"
+            % (export_format_line(), sep.join(cols), sep.join(types))
+        )
 
     def _staged_label_index_name(self, suffix="_tmp"):
         """
@@ -1937,7 +2241,96 @@ class PostgresTable(PostgresBase):
                 )
         return backup_number
 
-    def _swap_in_tmp(self, tables):
+    def _analyze(self, tables, suffix=""):
+        """
+        Refresh PostgreSQL's planner statistics for the given relations.
+
+        These are the server's own statistics, not the counts and stats
+        psycodict maintains: a relation that has just been bulk loaded has none
+        until autovacuum reaches it, and until then the planner costs queries
+        against it as though it were tiny.
+
+        Run on a ``_tmp`` copy before the swap rather than on the live table
+        after it, so that no query is served by an unanalyzed relation; the
+        catalog entry follows the relation through the rename.
+        """
+        for table in tables:
+            self._execute(
+                SQL("ANALYZE {0}").format(Identifier(table + suffix)), silent=True
+            )
+
+    def _reload_stats_valid(self, tables, countsfile, statsfile, restat, metafile=None, sep="|",
+                            ids_reassigned=False):
+        """
+        Whether a reload leaves the live counts and stats describing the live
+        data.
+
+        A reload replaces the search table wholesale, so the old cached answers
+        are about data that is no longer there; whether the new ones are about
+        the data that is comes down to two things.
+
+        They have to *arrive*: both cache companions must be in ``tables``, the
+        list this reload is actually going to swap.  A swap list holding the
+        search table and one companion, or none, leaves the live table paired
+        with a cache relation describing data that has just been replaced --
+        and a refreshed ``_tmp`` companion stranded under its temporary name.
+        Nothing in a reload builds such a list on purpose, but the deferred
+        swap in ``PostgresDatabase.reload_all`` used to assemble one from the
+        input filenames, so the check is made against the list rather than
+        against the arguments that suggested it.
+
+        And they have to *describe the new data*: either ``restat`` rebuilt
+        them from the loaded ``_tmp`` data, or the caller supplied both files
+        alongside the search file, which gets the same trust the search file
+        itself gets -- unless ``metafile`` records ``stats_valid`` false, or
+        the reload assigned or renumbered the ids.  An export of an invalid
+        table carries its stale cache rows along with that false, and loading
+        them is not rebuilding them; nor do counts keyed on the old ids
+        describe renumbered rows.  Failing both,
+        what is swapped in is an empty clone (nothing lost, but nothing
+        vouched for either) or, if some earlier operation left a ``_tmp`` copy
+        behind, a relation this reload never wrote.  Without ``saving``, no
+        companions are swapped at all.
+
+        INPUT:
+
+        - ``tables`` -- the exact list of base table names this reload will
+          hand to :meth:`reload_final_swap`
+        - ``countsfile``, ``statsfile``, ``metafile`` -- as passed to
+          :meth:`reload`
+        - ``restat`` -- as passed to :meth:`reload`, before or after its
+          ``None`` is resolved; both give the same answer
+        - ``sep`` -- the separator used in ``metafile``
+        - ``ids_reassigned`` -- whether this reload assigned or renumbered the
+          ids, so that loaded cache files, exported for the old ids, may hold
+          wrong answers to queries on ``id``
+        """
+        if not self.stats.saving:
+            return False
+        if self.stats.counts not in tables or self.stats.stats not in tables:
+            return False
+        if restat is None:
+            restat = countsfile is None or statsfile is None
+        if restat:
+            return True
+        if countsfile is None or statsfile is None or ids_reassigned:
+            return False
+        return self._metafile_stats_valid(metafile, sep) is not False
+
+    def _metafile_stats_valid(self, metafile, sep="|"):
+        """
+        The ``stats_valid`` recorded in an exported ``meta_tables`` file, or
+        None when there is no file or it predates the column.
+        """
+        if metafile is None:
+            return None
+        cols = self._meta_file_columns("meta_tables", metafile, sep)
+        if cols is None or "stats_valid" not in cols:
+            return None
+        line = _read_copy_rows(metafile, sep)[0]
+        return {"t": True, "f": False}.get(line[cols.index("stats_valid")])
+
+    def _swap_in_tmp(self, tables, stats_valid=False):
         """
         Helper function for ``reload``: appends _old{n} to the names of tables/indexes/pkeys
         and renames the _tmp versions to the live versions.
@@ -1945,10 +2338,25 @@ class PostgresTable(PostgresBase):
         INPUT:
 
         - ``tables`` -- a list of tables to rename (e.g. self.search_table, self.stats.counts, self.stats.stats)
+        - ``stats_valid`` -- whether the counts and statistics the live names
+          are left addressing describe the data the live names are left
+          addressing.  Written in this method's transaction, with the renames,
+          so that the two cannot come apart: a caller that swaps in a search
+          table while keeping the old cache companions has just made every
+          cached answer stale, and one that swaps in companions rebuilt or
+          loaded for the new data has just made them all correct.  The default
+          is the conservative answer, since a caller that has not thought about
+          it has usually done the former.
         """
         now = time.time()
+        # Before the swap, and outside its transaction: the _tmp relations are
+        # complete by now, and analyzing them here keeps the window in which
+        # the live names are locked as short as it was.
+        self._analyze(tables, "_tmp")
         backup_number = self._next_backup_number()
         with DelayCommit(self, silence=True):
+            # Before the renames, for the lock order (see _lock_stats_recorders).
+            self._set_stats_valid(stats_valid)
             self._swap(tables, "", "_old" + str(backup_number))
             self._swap(tables, "_tmp", "")
             # Which relation is which is known here, so the policy is looked up
@@ -1970,6 +2378,61 @@ class PostgresTable(PostgresBase):
                 "You should probably run `db.{0}.cleanup_from_reload()` "
                 "to save disc space"
             ).format(self.search_table, backup_number))
+
+    def _metafile_order_state(self, metafile, sep="|"):
+        """
+        The ordering metadata a metafile will install: ``(id_ordered,
+        out_of_order, sort)``.
+
+        A reload that carries a metafile replaces this table's sort with the
+        file's, so the renumbering it does has to follow *that* sort; reading
+        it here, before anything is rebuilt, is what lets
+        ``_generate_sorted_ids`` number the rows for the sort the table ends
+        up with rather than the one it is losing.  The file is validated as
+        strictly as ``_reload_meta`` validates it later.
+
+        INPUT:
+
+        - ``metafile`` -- a file holding this table's meta_tables row
+        - ``sep`` -- the column separator it was written with
+        """
+        meta_name = "meta_tables"
+        meta_cols, _, _ = _meta_cols_types_jsonb_idx(meta_name)
+        # the column which will match search_table
+        table_name = _meta_table_name(meta_name)
+        table_name_idx = meta_cols.index(table_name)
+        lines = _read_copy_rows(metafile, sep)
+        if len(lines) != 1:
+            raise RuntimeError("%s has more than one line" % (metafile,))
+        line = lines[0]
+        if line[table_name_idx] != self.search_table:
+            raise RuntimeError(
+                f"column {table_name_idx} (= {line[table_name_idx]}) "
+                f"in the file {metafile} doesn't match "
+                f"the search table name {self.search_table}"
+            )
+        flags = {}
+        for col in ["id_ordered", "out_of_order"]:
+            idx = meta_cols.index(col)
+            if line[idx] not in ['t', 'f']:
+                raise RuntimeError(
+                    f"column {idx} (= {line[idx]}) "
+                    f"in the file {metafile} is different from 't' or 'f'"
+                )
+            flags[col] = line[idx] == 't'
+        sort_idx = meta_cols.index("sort")
+        raw = line[sort_idx]
+        if raw is None:  # a table with no sort at all
+            sort = None
+        else:
+            try:
+                sort = json.loads(raw)
+            except ValueError as err:
+                raise RuntimeError(
+                    f"column {sort_idx} (= {raw}) in the file {metafile} "
+                    f"is not valid JSON: {err}"
+                )
+        return flags["id_ordered"], flags["out_of_order"], sort
 
     def _check_file_input(self, searchfile, kwds):
         """
@@ -2021,9 +2484,11 @@ class PostgresTable(PostgresBase):
                 SQL(
                     "SELECT rel.relname, con.conname FROM pg_constraint con "
                     "JOIN pg_class rel ON rel.oid = con.conrelid "
-                    "WHERE rel.relname = ANY(%s) AND con.conname ~ %s"
+                    "JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace "
+                    "WHERE nsp.nspname = %s AND rel.relname = ANY(%s) "
+                    "AND con.conname ~ %s"
                 ),
-                [tables, pattern],
+                [self._db.schema, tables, pattern],
                 silent=True,
             )
         ]
@@ -2036,9 +2501,9 @@ class PostgresTable(PostgresBase):
             for tbl, name in self._execute(
                 SQL(
                     "SELECT tablename, indexname FROM pg_indexes "
-                    "WHERE tablename = ANY(%s) AND indexname ~ %s"
+                    "WHERE schemaname = %s AND tablename = ANY(%s) AND indexname ~ %s"
                 ),
-                [tables, pattern],
+                [self._db.schema, tables, pattern],
                 silent=True,
             )
             if (tbl, name) not in found
@@ -2122,27 +2587,47 @@ class PostgresTable(PostgresBase):
 
         - ``searchfile`` -- a string, the file with data for the search table
         - ``countsfile`` -- a string (optional), giving a file containing counts
-            information for the table.
+            information for the table.  Loaded only when the table saves
+            statistics; otherwise it is reported and ignored.
         - ``statsfile`` -- a string (optional), giving a file containing stats
-            information for the table.
+            information for the table.  Same condition as ``countsfile``.
         - ``indexesfile`` -- a string (optional), giving a file containing index
             information for the table.
         - ``constraintsfile`` -- a string (optional), giving a file containing constraint
             information for the table.
         - ``metafile`` -- a string (optional), giving a file containing the meta
-            information for the table.
+            information for the table.  It replaces the sort along with the
+            order flags, so the ids are numbered by the sort it installs; one
+            claiming ``id_ordered`` and not ``out_of_order`` while installing
+            no sort is refused, since ascending id would have nothing to
+            follow.
         - ``resort`` -- whether to sort the ids after copying in the data.
             Only relevant for tables that are id_ordered.  Defaults to sorting
             when the searchfile does not contain ids.
-        - ``restat`` -- whether to refresh statistics afterward.  Default behavior
+        - ``restat`` -- whether to refresh statistics afterward, including
+            any loaded from ``countsfile`` and ``statsfile``.  Default behavior
             is to refresh stats if either countsfile or statsfile is missing.
+            Loaded cache files are not marked valid when this reload assigns
+            or renumbers the ids, since they were exported for the old ones.
         - ``final_swap`` -- whether to perform the final swap exchanging the
-            temporary table with the live one.
+            temporary table with the live one.  Deferring it defers the
+            validity transition too, so pass the returned plan's ``tables``,
+            ``ordered`` and ``stats_valid`` to ``reload_final_swap`` when the
+            time comes; it invalidates by default, and reassembling the swap
+            list by hand is how a refreshed cache companion gets stranded.
         - ``silence_meta`` -- suppress the warning message when using a metafile
         - ``adjust_schema`` -- If True, it will create the new tables using the
             header columns, otherwise expects the schema specified by the files
             to match the current one
         - ``kwds`` -- passed on to the ``COPY`` command.  Cannot include "columns".
+
+        OUTPUT:
+
+        A :data:`ReloadPlan` describing the swap: the exact list of base table
+        names whose ``_tmp`` copies belong at the live names, whether the
+        resulting cache companions describe the resulting data, and whether the
+        ids were resorted.  With ``final_swap`` it says what the swap did; with
+        ``final_swap=False`` it is what the deferred swap must be told.
 
         .. NOTE:
 
@@ -2181,8 +2666,20 @@ class PostgresTable(PostgresBase):
                     (self.stats.counts, _counts_cols, False, countsfile),
                     (self.stats.stats, _stats_cols, False, statsfile),
                 ])
+            elif countsfile is not None or statsfile is not None:
+                # Only a saving table loads its companions, so these are
+                # dropped on the floor.  Say so: silently ignoring a file the
+                # caller named looks like it worked, and the table keeps
+                # whatever counts it already had.
+                print(
+                    "Warning: %s does not save statistics (stats.saving is "
+                    "False), so the counts/stats files given are not loaded "
+                    "and the existing cached statistics are left in place; "
+                    "they are marked invalid, since they describe the data "
+                    "being replaced." % (self.search_table,)
+                )
             addedid = None
-            with DelayCommit(self, silence=True):
+            with self._writing(silence=True):
                 for table, cols, header, filename in tabledata:
                     if filename is None:
                         continue
@@ -2205,6 +2702,48 @@ class PostgresTable(PostgresBase):
                         % (table, time.time() - now, filename)
                     )
 
+                # Renumber ids in sort order before the keys are built: the
+                # renumber replaces the _tmp table, so it must run while that
+                # table still has no primary key or indexes to rebuild.
+                #
+                # A metafile replaces the order flags *and* the sort, so what it
+                # will install decides both whether to renumber and what to
+                # renumber by -- resort_sort, not the sort currently configured,
+                # since numbering the rows by a sort the table is about to stop
+                # having would install ids that satisfy nothing while claiming
+                # to be ordered.  Read whether or not this reload renumbers, so
+                # that the check below also covers a metafile installed without
+                # one.
+                resort_sort = None
+                if metafile:
+                    meta_ordered, meta_out_of_order, resort_sort = self._metafile_order_state(
+                        metafile, sep=sep
+                    )
+                    if meta_ordered and not meta_out_of_order and not resort_sort:
+                        # Ascending id cannot follow a sort the table does not
+                        # have.  Left alone this numbers the rows by the sort
+                        # being replaced and then installs the combination the
+                        # id-order audit reports as an error.  Raised inside
+                        # the DelayCommit, before anything is rebuilt or
+                        # swapped, so the live table is untouched.
+                        raise ValueError(
+                            "%s claims id_ordered = true and out_of_order = false "
+                            "but installs no sort, so there is nothing for "
+                            "ascending id to follow.  Give the metafile a sort, "
+                            "or let it record out_of_order = true." % (metafile,)
+                        )
+                    if meta_ordered:
+                        self._require_id_orderable(resort_sort)
+                    resort = bool(resort) and meta_ordered and not meta_out_of_order
+                elif resort and not self._id_ordered:
+                    # this table doesn't need to be sorted
+                    resort = False
+                if resort:
+                    self._generate_sorted_ids(suffix=suffix, sort=resort_sort)
+                    ordered = True
+                else:
+                    ordered = False
+
                 self.restore_pkeys(suffix=suffix)
 
                 # update the indexes
@@ -2217,47 +2756,6 @@ class PostgresTable(PostgresBase):
                 # Also restores constraints
                 self.restore_indexes(suffix=suffix)
 
-                if resort:
-                    if metafile:
-                        # read the metafile
-                        # using code from _reload_meta
-                        meta_name = 'meta_tables'
-                        meta_cols, _, _ = _meta_cols_types_jsonb_idx(meta_name)
-                        # the column which will match search_table
-                        table_name = _meta_table_name(meta_name)
-                        table_name_idx = meta_cols.index(table_name)
-                        with open(metafile, "r") as F:
-                            lines = list(csv.reader(F, delimiter=str(sep)))
-                            if len(lines) != 1:
-                                raise RuntimeError(
-                                    "%s has more than one line" % (metafile,)
-                                )
-                            line = lines[0]
-                            if line[table_name_idx] != self.search_table:
-                                raise RuntimeError(
-                                    f"column {table_name_idx} (= {line[table_name_idx]}) "
-                                    f"in the file {metafile} doesn't match "
-                                    f"the search table name {self.search_table}"
-                                )
-                            for col in ["id_ordered", "out_of_order"]:
-                                idx = meta_cols.index(col)
-                                if line[idx] not in ['t', 'f']:
-                                    raise RuntimeError(
-                                        f"column {idx} (= {line[idx]}) "
-                                        f"in the file {metafile} is different from 't' or 'f'"
-                                    )
-                            resort = (
-                                line[meta_cols.index("id_ordered")] == 't'
-                                and line[meta_cols.index("out_of_order")] == 'f'
-                            )
-                    else:
-                        if not self._id_ordered: # this table doesn't need to be sorted
-                            resort = False
-                    # tracks the success of resort
-                    ordered = self.resort(suffix=suffix)
-                else:
-                    ordered = False
-
                 # Ensure stats/counts tables are backed up and new empty ones created
                 if self.stats.saving:
                     for table in [self.stats.counts, self.stats.stats]:
@@ -2268,23 +2766,42 @@ class PostgresTable(PostgresBase):
                             # Add to tables list so it gets backed up in the swap
                             tables.append(table)
 
-                    # Only refresh stats if restat is True
-                    if restat and (countsfile is None or statsfile is None):
-                        self.stats.refresh_stats(suffix=suffix)
+                    # Loaded cache files are rebuilt too when restat was
+                    # asked for: they may be an export of stale caches.
+                    if restat:
+                        self.stats.refresh_stats(
+                            suffix=suffix, families_from=suffix if statsfile is not None else ""
+                        )
 
                 if self.stats.counts in tables:
                     # create index on counts table
                     self._create_counts_indexes(suffix=suffix)
 
+                # What the final swap has to be told, decided here, where the
+                # relations this reload prepared are known.  A deferred swap
+                # gets it from the return value rather than reconstructing it,
+                # so that it cannot swap a different set than was prepared.
+                plan = ReloadPlan(
+                    tables=list(tables),
+                    stats_valid=self._reload_stats_valid(
+                        tables, countsfile, statsfile, restat, metafile, sep,
+                        ids_reassigned=bool(addedid or ordered),
+                    ),
+                    ordered=bool(ordered),
+                )
                 if final_swap:
-                    self.reload_final_swap(tables=tables,
-                                           metafile=metafile,
-                                           ordered=ordered)
+                    self.reload_final_swap(
+                        tables=plan.tables,
+                        metafile=metafile,
+                        ordered=plan.ordered,
+                        stats_valid=plan.stats_valid,
+                    )
                 elif metafile is not None and not silence_meta:
                     print("Warning: since the final swap was not requested, we have not updated meta_tables")
                     print("when performing the final swap with reload_final_swap, pass the metafile as an argument to update the meta_tables")
                 print("Reloaded %s in %.3f secs" % (self.search_table, time.time() - now_overall))
             aborted = False
+            return plan
         finally:
             self._log_db_change(
                 "reload",
@@ -2294,7 +2811,8 @@ class PostgresTable(PostgresBase):
                 stats=(statsfile is not None),
             )
 
-    def reload_final_swap(self, tables=None, metafile=None, ordered=False, sep="|"):
+    def reload_final_swap(self, tables=None, metafile=None, ordered=False, sep="|",
+                          stats_valid=False):
         """
         Renames the ``_tmp`` versions of ``tables`` to the live versions,
         and updates the corresponding meta_tables row if ``metafile`` is provided.
@@ -2304,8 +2822,25 @@ class PostgresTable(PostgresBase):
         - ``tables`` -- list of strings (optional), of the tables to be renamed.  If None is provided, renames all the tables ending in ``_tmp``
         - ``metafile`` -- a string (optional), giving a file containing the meta information for the table.
         - ``sep`` -- a character (default ``|``) to separate columns
+        - ``ordered`` -- whether ascending id follows the sort in the tables
+          being swapped in, so that the live table may be marked ordered.
+        - ``stats_valid`` -- whether the counts and statistics that end up at
+          the live names describe the search table that ends up at the live
+          name.  Passed to :meth:`_swap_in_tmp`, which writes it with the
+          renames; the caller states it rather than the flag being inherited,
+          since what the old live table's flag said is a fact about data that
+          is no longer there.  The default is the conservative answer.
+
+        A ``metafile`` carries a ``stats_valid`` column of its own, and here it
+        is overruled: it records what was true of the table the file was
+        exported from, at export time, and cannot know whether the counts and
+        stats relations swapped in here were rebuilt.  (:meth:`reload` does
+        consult it when deciding ``stats_valid``: a false there keeps loaded
+        cache files from being marked valid.)  It is applied first so that the
+        rest of the row (the sort order, ``id_ordered``, and the rest) takes
+        effect, and ``stats_valid`` is then set to what this swap actually did.
         """
-        with DelayCommit(self, silence=True):
+        with self._writing(silence=True):
             if tables is None:
                 # _swap_in_tmp takes the base names and appends the _tmp
                 # itself, so record the base name (not the _tmp one) of each
@@ -2316,9 +2851,12 @@ class PostgresTable(PostgresBase):
                     if self._table_exists(tablename + "_tmp"):
                         tables.append(tablename)
 
-            self._swap_in_tmp(tables)
+            self._swap_in_tmp(tables, stats_valid=stats_valid)
             if metafile is not None:
                 self.reload_meta(metafile, sep=sep)
+                # reload_meta rewrote the whole row, including the flag the
+                # swap had just set; restate it (see the docstring).
+                self._set_stats_valid(stats_valid)
             if ordered:
                 self._set_ordered()
             # The swapped-in table's row count bears no relation to the old
@@ -2337,7 +2875,22 @@ class PostgresTable(PostgresBase):
             [self.search_table],
         ).fetchone()
         table = self._db._search_table_class_(self._db, *tabledata)
+        previous = self._db.tables.get(self.search_table)
         self._db.tables[self.search_table] = table
+        if previous is not None:
+            self._db._on_rollback(
+                partial(self._unregister_replacement, previous, table)
+            )
+
+    def _unregister_replacement(self, previous, replacement):
+        """
+        Undo, after a rollback, ``reload_final_swap``'s registration of an
+        object describing the swapped-in table: the old relations are back, so
+        the object registered before describes them.  ``replacement`` may
+        still be held by a caller, so its ordering claim is withdrawn too.
+        """
+        self._db.tables[self.search_table] = previous
+        replacement._out_of_order = True
 
     def drop_tmp(self):
         """
@@ -2368,6 +2921,10 @@ class PostgresTable(PostgresBase):
         The grant policy is reapplied to both relations afterwards: PostgreSQL
         privileges follow a relation through a rename, so without that the
         restored table would come back with its backup's privileges.
+
+        An ``id_ordered`` table is marked ``out_of_order`` afterwards, since
+        the order state of the restored rows was not kept with the backup;
+        ``resort()`` re-establishes it.
         """
         if self._table_exists(self.search_table + "_tmp"):
             print(
@@ -2381,16 +2938,31 @@ class PostgresTable(PostgresBase):
                 raise ValueError("No old tables available to revert from.")
         elif not self._table_exists("%s_old%s" % (self.search_table, backup_number)):
             raise ValueError("Backup %s does not exist" % backup_number)
-        with DelayCommit(self, silence=True):
+        with self._writing(silence=True):
             old = "_old" + str(backup_number)
             tables = []
             for suffix in ["", "_stats", "_counts"]:
                 tablename = "{0}{1}".format(self.search_table, suffix)
                 if self._table_exists(tablename + old):
                     tables.append(tablename)
+            # A backup carries no validity bit of its own -- meta_tables has
+            # one row, for the live name, and it followed the live table
+            # rather than the relations just restored.  It may therefore say
+            # true of caches that were invalid when they were backed up, so
+            # the flag is cleared and a refresh is what earns it back.  Marked
+            # here, with the renames, so the two commit together, and before
+            # them for the lock order (see _lock_stats_recorders).
+            self._set_stats_valid(False)
+            if self._id_ordered:
+                self._break_order()
             self._swap(tables, "", "_tmp")
             self._swap(tables, old, "")
             self._swap(tables, "_tmp", old)
+            # The total is maintained rather than cached, so the gate above
+            # does not cover it and it has to be made true: what meta_tables
+            # holds counts the table that is now the backup.  reload_final_swap
+            # recounts for the same reason.
+            self.stats._set_total(self.stats._slow_count({}, record=False))
             # The exchange moved each relation's privileges to the other one,
             # so both are told again what they are -- inside this DelayCommit,
             # with the renames.
@@ -2466,6 +3038,7 @@ class PostgresTable(PostgresBase):
         "drop_pkeys",
         "restore_pkeys",
         "set_sort",
+        "resort",
         "set_label",
         "set_importance",
         "reload",
@@ -2676,7 +3249,19 @@ class PostgresTable(PostgresBase):
             def update_from_file(datafile, label_col=None, inplace=True, **kwds):
                 if not inplace:
                     raise ValueError("update_from_file on a staged table is always performed in place")
-                return unstaged_update_from_file(datafile, label_col=label_col, inplace=True, **kwds)
+                # Writes to the staged copy are in place on that copy, which is
+                # not the live table; resorting it inline would defeat the
+                # point of staging.  Drop any resort request rather than letting
+                # the in-place guard reject it -- the caller resorts the live
+                # table after the commit, with resort().  Dropping the request
+                # does not hide the fact that the ordering moved: whether the
+                # file touches a sort column is decided from the file, so the
+                # write still records it in staged._out_of_order, which the
+                # commit transfers to the live table.
+                kwds.pop("resort", None)
+                return unstaged_update_from_file(
+                    datafile, label_col=label_col, inplace=True, resort=False, **kwds
+                )
 
             staged.update_from_file = update_from_file
             # With reindex set, insert_many drops the primary key around the
@@ -2722,7 +3307,7 @@ class PostgresTable(PostgresBase):
                     Identifier(self._staged_label_index_name(suffix))))
         aborted = True
         try:
-            with DelayCommit(self, silence=True):
+            with self._writing(silence=True):
                 # Build the indexes and constraints recorded in meta_indexes
                 # and meta_constraints, as reload does just before its swap
                 self.restore_indexes(suffix=suffix)
@@ -2777,16 +3362,18 @@ class PostgresTable(PostgresBase):
           may have broken) the id ordering.
         """
         # The staged writes could not update the meta_tables row (it is
-        # keyed on the live name), so transfer the order flag and invalidate
-        # the statistics: the swapped-in counts and stats tables are empty,
-        # not refreshed
+        # keyed on the live name), so transfer the order flag here.
         if out_of_order:
             self._break_order()
-        self._break_stats()
         # reload_final_swap backs the live tables up under _old<n>, renames
         # the _tmp ones into place, recounts the total and replaces the
-        # table object held by the database
-        self.reload_final_swap(tables=self._staged_tables(), ordered=False)
+        # table object held by the database.  stats_valid=False because the
+        # counts and stats tables it swaps in are the staged ones, which are
+        # empty rather than refreshed; it is written with the renames, so the
+        # invalidation and the swap commit together.
+        self.reload_final_swap(
+            tables=self._staged_tables(), ordered=False, stats_valid=False
+        )
 
     def staged_force_swap(self):
         """
@@ -2820,7 +3407,7 @@ class PostgresTable(PostgresBase):
                 "Cannot force a staged swap on %s: %s missing"
                 % (self.search_table, ", ".join(missing))
             )
-        with DelayCommit(self, silence=True):
+        with self._writing(silence=True):
             # The staging-only label index: a commit that got as far as its
             # drift check has already dropped it, but staged tables left by
             # a session that died before commit still carry it, and _swap
@@ -2841,17 +3428,23 @@ class PostgresTable(PostgresBase):
         """
         # A failed write can leave the connection in an aborted transaction;
         # clear it so that the drops below can run
-        self.conn.rollback()
+        self._db._rollback()
         self.drop_tmp()
         self._log_db_change("staged", logid=logid, aborted=True)
 
     def max_id(self, table=None):
         """
         The largest id occurring in the given table.  Used in the random method.
+
+        Returns -1 for a table with no rows, which is below every id psycodict
+        generates; callers distinguishing "empty" from "has rows" must test
+        ``< 0`` rather than ``< 1``, since 0 is a legitimate id.
         """
         if table is None:
             table = self.search_table
-        res = self._execute(SQL("SELECT MAX(id) FROM {}".format(table))).fetchone()[0]
+        res = self._execute(
+            SQL("SELECT MAX(id) FROM {0}").format(Identifier(table))
+        ).fetchone()[0]
         if res is None:
             res = -1
         return res
@@ -2860,10 +3453,16 @@ class PostgresTable(PostgresBase):
     def min_id(self, table=None):
         """
         The smallest id occurring in the given table.  Used in the random method.
+
+        Returns 0 for a table with no rows.  Unlike :meth:`max_id` that is not a
+        sentinel a caller can test for, since 0 is also a real id; pair it with
+        ``max_id() < 0`` to detect an empty table.
         """
         if table is None:
             table = self.search_table
-        res = self._execute(SQL("SELECT MIN(id) FROM {}".format(table))).fetchone()[0]
+        res = self._execute(
+            SQL("SELECT MIN(id) FROM {0}").format(Identifier(table))
+        ).fetchone()[0]
         if res is None:
             res = 0
         return res
@@ -2894,18 +3493,20 @@ class PostgresTable(PostgresBase):
             If the search file contains ids, they should be contiguous,
             starting immediately after the current max id (or at 1 if empty).
         """
+        self._forbid_row_level_resort(resort, "copy_from")
         self._check_file_input(searchfile, kwds)
         logid = self._check_locks("copy_from", datafile=searchfile)
         aborted = True
         search_count = -1
         try:
-            with DelayCommit(self, silence=True):
+            with self._writing(silence=True):
                 if reindex is None:
-                    rowcount = 0
-                    with open(searchfile) as F:
-                        for line in F:
-                            rowcount += 1
-                    reindex = rowcount > 1003 # 3 header lines
+                    # Data rows, not physical lines: the header is three lines
+                    # in a format-0 file and four in a marked one, so counting
+                    # lines would put the documented boundary in a different
+                    # place for each format.
+                    rowcount = self._count_data_rows(searchfile, sep=kwds.get("sep", "|"))
+                    reindex = rowcount > 1000
                 if reindex:
                     self.drop_indexes(permanent=False)
                 now = time.time()
@@ -2914,11 +3515,13 @@ class PostgresTable(PostgresBase):
                 )
                 print("Loaded data into %s in %.3f secs" % (self.search_table, time.time() - now))
                 self._break_order()
-                if self._id_ordered and resort:
-                    self.resort()
                 if reindex:
                     self.restore_indexes()
                 self._break_stats()
+                # A bulk COPY can change the table's size and distribution
+                # enough that the planner's statistics no longer describe it,
+                # and the stats refresh below plans against them.
+                self._analyze([self.search_table])
                 if self.stats.saving and restat:
                     self.stats.refresh_stats(total=False)
                 self.stats._update_total(search_count)
@@ -3028,7 +3631,7 @@ class PostgresTable(PostgresBase):
                             for data in copy:
                                 F.write(bytes(data).decode())
                     except Exception:
-                        self.conn.rollback()
+                        self._db._rollback()
                         raise
                 print(
                     "\tExported %s in %.3f secs to %s"
@@ -3074,14 +3677,22 @@ class PostgresTable(PostgresBase):
           If ``sort`` is ``None``, then ``id_ordered`` will be set to ``False``.
         - ``resort`` -- whether to resort the table ids when changing the sort to a non None value
           and if id_ordered=True
+
+        A descending ``id`` term is refused with ``id_ordered``, since ascending
+        ids cannot follow it.
         """
-        self._set_sort(sort)
-        with DelayCommit(self, silence=True):
+        if sort and id_ordered:
+            self._require_id_orderable(sort)
+        with self._writing(silence=True):
+            self._db._on_rollback(
+                partial(self._restore_sort, self._sort_orig, self._id_ordered)
+            )
+            self._set_sort(sort)
             sort_json = Json(sort) if sort else None
             self._id_ordered = id_ordered if sort else False
-            self._execute(SQL(
+            self._write_meta_row(self.search_table, SQL(
                 "UPDATE meta_tables SET (sort, id_ordered) = (%s, %s) WHERE name = %s"),
-                          [sort_json, self._id_ordered, self.search_table])
+                [sort_json, self._id_ordered, self.search_table])
             self._break_order() # set out_order = False
 
             if sort:
@@ -3092,6 +3703,10 @@ class PostgresTable(PostgresBase):
                 if self._id_ordered and resort:
                     self.resort()
             self._log_db_change("set_sort", sort=sort)
+
+    def _restore_sort(self, sort, id_ordered):
+        self._set_sort(sort)
+        self._id_ordered = id_ordered
 
     def set_label(self, label_col=None):
         """
@@ -3105,7 +3720,7 @@ class PostgresTable(PostgresBase):
         if not (label_col is None or label_col in self.search_cols):
             raise ValueError("%s is not a search column" % label_col)
         modifier = SQL("UPDATE meta_tables SET label_col = %s WHERE name = %s")
-        self._execute(modifier, [label_col, self.search_table])
+        self._write_meta_row(self.search_table, modifier, [label_col, self.search_table])
         self._label_col = label_col
 
     def get_label(self):
@@ -3170,7 +3785,7 @@ class PostgresTable(PostgresBase):
             # invalid type must leave both the table and this object alone.
             datatype = self._check_col_datatype(datatype)
             table = self.search_table
-            with DelayCommit(self, silence=True):
+            with self._writing(silence=True):
                 modifier = SQL("ALTER TABLE {0} ADD COLUMN {1} {2}").format(
                     Identifier(table), Identifier(name), column_type_sql(datatype)
                 )
@@ -3208,7 +3823,15 @@ class PostgresTable(PostgresBase):
                     "Sorting for %s depends on %s; change default sort order with set_sort() before dropping column"
                     % (self.search_table, name)
                 )
-            with DelayCommit(self, silence=True):
+            with self._writing(silence=True):
+                # It deletes counts and stats rows, so it takes the lock first;
+                # touching the row also turns away a reader still holding a
+                # count of the column it computed before the drop.
+                self._write_meta_row(
+                    self.search_table,
+                    SQL("UPDATE meta_tables SET name = name WHERE name = %s"),
+                    [self.search_table],
+                )
                 self.column_description(name, drop=True)
                 if name in self.search_cols:
                     table = self.search_table
@@ -3254,7 +3877,7 @@ class PostgresTable(PostgresBase):
         Use this method to mark a table important or not important.
         """
         updater = SQL("UPDATE meta_tables SET important = %s WHERE name = %s")
-        self._execute(updater, [importance, self.search_table])
+        self._write_meta_row(self.search_table, updater, [importance, self.search_table])
 
 
 class StagedWriteContext():
