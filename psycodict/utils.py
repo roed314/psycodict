@@ -250,7 +250,11 @@ class DelayCommit():
             self.obj._nocommit_stack -= 1
             self.obj._silenced = self._orig_silenced
             if exc_type is None and self.obj._nocommit_stack == 0 and self.final_commit:
-                self.obj.conn.commit()
+                try:
+                    self.obj.conn.commit()
+                except BaseException:
+                    self.obj._rolled_back()
+                    raise
                 self.obj._committed()
             if exc_type is not None:
                 self.obj.conn.rollback()

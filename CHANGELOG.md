@@ -413,15 +413,18 @@ hardening standalone use; the highlights:
   copy already said so is a transition skipped on stale information; the row
   lock that `UPDATE` takes is also what serializes a refresh against concurrent
   writers, a refresh now claiming the row before it rebuilds anything rather
-  than only restoring it at the end. A value computed on a miss (by
-  `count`, `count_distinct`, `max`/`min`/`sum`, `random`, `add_stats` or
-  `add_numstats`) is recorded only if the `meta_tables` row's `xmin` is
+  than only restoring it at the end. A value a reader computes on a miss (by
+  `count`, `count_distinct`, `max`/`min`/`sum`, `random`, or a family built
+  for `column_counts`, `numstats` or `_get_values_counts`) is recorded only
+  in a transaction of its own, only if the `meta_tables` row's `xmin` is
   unchanged since before it was computed, checked under READ COMMITTED and a
-  shared per-table advisory lock that every write of the row takes
-  exclusively first, so a slow count cannot overwrite a refresh that committed
-  while it ran, and writers and refreshes take their locks in one order.
-  When recording is skipped the call still answers from what it computed,
-  including `column_counts` and `numstats` for a family it had to build.
+  shared per-table advisory lock, so a slow count cannot overwrite a refresh
+  that committed while it ran. Every write takes that lock exclusively before
+  touching the table, so writers and refreshes take their locks in one order.
+  When recording is skipped, or fails for want of privileges, the call still
+  answers from what it computed, and a failed recording never rolls back a
+  caller's transaction. An explicit `add_stats` or `add_numstats` is a write
+  and takes the lock before computing.
 - **Every replacement and bulk path makes its validity transition, in the
   transaction that does the work.** `update_from_file` (in place or not),
   `rewrite`, `reload`, `reload_all`, `reload_revert` and the staged swaps could
@@ -504,12 +507,16 @@ hardening standalone use; the highlights:
   key, indexes, constraints, grants and counts/stats companions rebuilt,
   `ANALYZE` run, previous table kept as an `_oldN` backup. **The ids change.**
   A table already ordered reports nothing to do unless `force=True`.
+  Writes through psycodict wait for a running resort rather than being lost
+  in its swap.
   `reload_revert()` now marks an `id_ordered` table `out_of_order`, since the
   restored rows' order state is not kept with the backup. An id-ordered sort
   may end in an ascending `id` but not contain a descending one, which
   `set_sort`, `resort` and an ordered `metafile` now refuse. If an enclosing
-  `DelayCommit` rolls back, table objects stop claiming the order it undid,
-  and `resort()` is no longer available on a staged handle.
+  transaction rolls back (including through a failed commit or an aborted
+  `staged()` block), table objects stop claiming the order it undid and get
+  back their previous sort; `resort()` reads the sort and order flags from
+  `meta_tables`, and is no longer available on a staged handle.
 - **Row-level writes no longer resort.** `resort=True` on `insert_many`,
   `update`, `copy_from` or an in-place `update_from_file` now raises and points
   at `resort()`, so a small write cannot silently trigger a full-table rebuild;
