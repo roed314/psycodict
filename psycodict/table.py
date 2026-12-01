@@ -18,6 +18,7 @@ import time
 import re
 from bisect import bisect
 from collections import namedtuple
+from contextlib import contextmanager
 from functools import partial
 
 from psycopg.sql import SQL, Identifier, Placeholder, Literal
@@ -1187,6 +1188,22 @@ class PostgresTable(PostgresBase):
                 print(locktype + " " * (typelen - len(locktype)) + str(pid))
             raise LockError("Table is locked.  Please resolve the lock by killing the above processes and try again")
 
+    @contextmanager
+    def _writing(self, silence=None):
+        """
+        A ``DelayCommit`` for a change to the live table, whose first statement
+        takes :meth:`_lock_stats_recorders`.
+
+        The lock order is: that lock before the transaction's first access to
+        the live search table, its ``meta_tables`` row or its cache relations.
+        A write that locked the table first (dropping its primary key, say)
+        and then waited for the stats lock would deadlock against a refresh
+        holding the stats lock and waiting to read the table.
+        """
+        with DelayCommit(self, silence=silence):
+            self._lock_stats_recorders(self.search_table)
+            yield
+
     def _set_stats_valid(self, valid):
         """
         Write this table's ``stats_valid`` flag, unconditionally.
@@ -1515,7 +1532,7 @@ class PostgresTable(PostgresBase):
                 dropper = SQL("DROP TABLE {0}").format(Identifier(tmp_table))
                 self._execute(dropper)
 
-            with DelayCommit(self, silence=True):
+            with self._writing(silence=True):
                 if self._table_exists(tmp_table):
                     drop_tmp()
                 self._create_table(tmp_table,
@@ -1647,7 +1664,7 @@ class PostgresTable(PostgresBase):
         aborted = True
         nrows = -1
         try:
-            with DelayCommit(self, silence=True):
+            with self._writing(silence=True):
                 qstr, values = self._parse_dict(query)
                 if qstr is None:
                     qstr = SQL("")
@@ -1680,7 +1697,7 @@ class PostgresTable(PostgresBase):
         logid = self._check_locks("update")
         aborted = True
         try:
-            with DelayCommit(self):
+            with self._writing():
                 qstr, values = self._parse_dict(query)
                 if qstr is None:
                     qstr = SQL("")
@@ -1743,7 +1760,7 @@ class PostgresTable(PostgresBase):
                 if col not in self.search_cols:
                     raise ValueError("%s is not a column of %s" % (col, self.search_table))
             cases = [(self.search_table, search_data)]
-            with DelayCommit(self, silence=True):
+            with self._writing(silence=True):
                 # We have to split this command into a SELECT and an INSERT statement
                 # rather than using postgres' INSERT INTO ... ON CONFLICT statement
                 # because we have to take different additional steps depending on whether
@@ -1844,7 +1861,7 @@ class PostgresTable(PostgresBase):
             # detail that must not leak into them.
             search_data = [dict(D) for D in data]
             search_cols = set(data[0])
-            with DelayCommit(self):
+            with self._writing():
                 jsonb_cols = [col for col, typ in self.col_type.items() if typ == "jsonb"]
                 for i, SD in enumerate(search_data):
                     if set(SD) != search_cols:
@@ -2633,7 +2650,7 @@ class PostgresTable(PostgresBase):
                     "being replaced." % (self.search_table,)
                 )
             addedid = None
-            with DelayCommit(self, silence=True):
+            with self._writing(silence=True):
                 for table, cols, header, filename in tabledata:
                     if filename is None:
                         continue
@@ -2794,7 +2811,7 @@ class PostgresTable(PostgresBase):
         rest of the row (the sort order, ``id_ordered``, and the rest) takes
         effect, and ``stats_valid`` is then set to what this swap actually did.
         """
-        with DelayCommit(self, silence=True):
+        with self._writing(silence=True):
             if tables is None:
                 # _swap_in_tmp takes the base names and appends the _tmp
                 # itself, so record the base name (not the _tmp one) of each
@@ -2892,7 +2909,7 @@ class PostgresTable(PostgresBase):
                 raise ValueError("No old tables available to revert from.")
         elif not self._table_exists("%s_old%s" % (self.search_table, backup_number)):
             raise ValueError("Backup %s does not exist" % backup_number)
-        with DelayCommit(self, silence=True):
+        with self._writing(silence=True):
             old = "_old" + str(backup_number)
             tables = []
             for suffix in ["", "_stats", "_counts"]:
@@ -3261,7 +3278,7 @@ class PostgresTable(PostgresBase):
                     Identifier(self._staged_label_index_name(suffix))))
         aborted = True
         try:
-            with DelayCommit(self, silence=True):
+            with self._writing(silence=True):
                 # Build the indexes and constraints recorded in meta_indexes
                 # and meta_constraints, as reload does just before its swap
                 self.restore_indexes(suffix=suffix)
@@ -3361,7 +3378,7 @@ class PostgresTable(PostgresBase):
                 "Cannot force a staged swap on %s: %s missing"
                 % (self.search_table, ", ".join(missing))
             )
-        with DelayCommit(self, silence=True):
+        with self._writing(silence=True):
             # The staging-only label index: a commit that got as far as its
             # drift check has already dropped it, but staged tables left by
             # a session that died before commit still carry it, and _swap
@@ -3453,7 +3470,7 @@ class PostgresTable(PostgresBase):
         aborted = True
         search_count = -1
         try:
-            with DelayCommit(self, silence=True):
+            with self._writing(silence=True):
                 if reindex is None:
                     rowcount = 0
                     with open(searchfile) as F:
@@ -3636,7 +3653,7 @@ class PostgresTable(PostgresBase):
         """
         if sort and id_ordered:
             self._require_id_orderable(sort)
-        with DelayCommit(self, silence=True):
+        with self._writing(silence=True):
             self._db._on_rollback(
                 partial(self._restore_sort, self._sort_orig, self._id_ordered)
             )
@@ -3738,7 +3755,7 @@ class PostgresTable(PostgresBase):
             # invalid type must leave both the table and this object alone.
             datatype = self._check_col_datatype(datatype)
             table = self.search_table
-            with DelayCommit(self, silence=True):
+            with self._writing(silence=True):
                 modifier = SQL("ALTER TABLE {0} ADD COLUMN {1} {2}").format(
                     Identifier(table), Identifier(name), column_type_sql(datatype)
                 )
@@ -3776,7 +3793,7 @@ class PostgresTable(PostgresBase):
                     "Sorting for %s depends on %s; change default sort order with set_sort() before dropping column"
                     % (self.search_table, name)
                 )
-            with DelayCommit(self, silence=True):
+            with self._writing(silence=True):
                 # It deletes counts and stats rows, so it takes the lock first;
                 # touching the row also turns away a reader still holding a
                 # count of the column it computed before the drop.

@@ -14,7 +14,7 @@ import time
 
 import pytest
 
-from psycopg.sql import SQL, Identifier
+from psycopg.sql import SQL, Identifier, Literal
 
 from conftest import sample_row
 from psycodict.utils import DelayCommit
@@ -1497,20 +1497,21 @@ def test_random_does_not_record_a_count_a_refresh_has_replaced(
     assert cached_table.stats.quick_count(query) in (None, truth)
 
 
-@pytest.mark.parametrize("builder", ["add_stats", "add_numstats"])
+@pytest.mark.parametrize("builder", ["column_counts", "numstats"])
 def test_a_family_builder_does_not_record_what_a_refresh_replaced(
     cached_table, other_handle, monkeypatch, builder
 ):
     """
-    ``add_stats`` and ``add_numstats`` compute a whole family and then replace
-    its rows; a write and refresh committing in between must win.
+    A reader building a missing family computes it and then replaces its
+    rows; a write and refresh committing in between must win.  (An explicit
+    ``add_stats`` is a writer, holding writes out for its whole build.)
     """
     reader = twin(cached_table, other_handle)
     reader.stats.saving = True
-    if builder == "add_stats":
-        hook, build, label = "_compute_stats", lambda: reader.stats.add_stats(["flag"]), "l0"
+    if builder == "column_counts":
+        hook, build, label = "_compute_stats", lambda: reader.stats.column_counts("flag"), "l0"
     else:
-        hook, build, label = "_compute_numstats", lambda: reader.stats.add_numstats("n", ["flag"]), "l198"
+        hook, build, label = "_compute_numstats", lambda: reader.stats.numstats("n", ["flag"]), "l198"
     original = getattr(reader.stats, hook)
 
     def compute_then_write(*args, **kwds):
@@ -1522,7 +1523,7 @@ def test_a_family_builder_does_not_record_what_a_refresh_replaced(
     build()
 
     assert stats_valid_in_meta(cached_table) is True
-    if builder == "add_stats":
+    if builder == "column_counts":
         assert cached_table.stats.column_counts("flag")[True] == NFLAGGED - 1
     else:
         assert cached_table.stats.numstats("n", ["flag"])[(True,)]["max"] == 195
@@ -1685,16 +1686,22 @@ def test_a_restat_reload_keeps_the_imported_stat_families(db, table_factory, tmp
     assert live.stats.quick_count({"flag": True}) == 4
 
 
+WEB_PASSWORD = "psycodict-test-web"
+
+
 @pytest.fixture
 def webserver_role(db):
     """
     A login role, granted what ``LMFDBGrantPolicy`` gives ``webserver``.
+
+    It has a password because CI connects with password authentication.
     """
     import uuid
 
     name = "psycodict_test_web_%s" % uuid.uuid4().hex[:8]
     try:
-        db._execute(SQL("CREATE ROLE {0} LOGIN").format(Identifier(name)))
+        db._execute(SQL("CREATE ROLE {0} LOGIN PASSWORD {1}").format(
+            Identifier(name), Literal(WEB_PASSWORD)))
     except Exception:
         db.conn.rollback()
         pytest.skip("this test user may not create roles")
@@ -1703,38 +1710,79 @@ def webserver_role(db):
     db._execute(SQL("DROP ROLE {0}").format(Identifier(name)))
 
 
-def test_count_distinct_answers_when_it_may_not_update_the_cache(
-    cached_table, config, webserver_role
-):
+def _webserver_handle(table, config, role):
+    """
+    ``table``, seen through a connection as ``role`` with the webserver's
+    grants on it: SELECT everywhere, INSERT but not UPDATE on its caches.
+    """
     from psycodict.database import PostgresDatabase
 
-    grants = [(cached_table.search_table, "SELECT")]
+    grants = [(table.search_table, "SELECT")]
     grants += [(meta, "SELECT") for meta in (
         "meta_tables", "meta_tables_hist", "meta_indexes", "meta_indexes_hist",
         "meta_constraints", "meta_constraints_hist", "meta_format",
     )]
-    grants += [(rel, "SELECT, INSERT") for rel in (cached_table.stats.counts, cached_table.stats.stats)]
+    grants += [(rel, "SELECT, INSERT") for rel in (table.stats.counts, table.stats.stats)]
     for rel, privileges in grants:
-        if cached_table._table_exists(rel):
-            cached_table._execute(SQL("GRANT " + privileges + " ON TABLE {0} TO {1}").format(
-                Identifier(rel), Identifier(webserver_role)))
+        if table._table_exists(rel):
+            table._execute(SQL("GRANT " + privileges + " ON TABLE {0} TO {1}").format(
+                Identifier(rel), Identifier(role)))
+    web = PostgresDatabase(config=config, user=role, password=WEB_PASSWORD)
+    handle = web[table.search_table]
+    handle.stats.saving = True
+    return handle
 
+
+def test_count_distinct_answers_when_it_may_not_update_the_cache(
+    cached_table, config, webserver_role
+):
     query = {"flag": True}
-    web = PostgresDatabase(config=config, user=webserver_role)
+    table = _webserver_handle(cached_table, config, webserver_role)
     try:
-        table = web[cached_table.search_table]
-        table.stats.saving = True
         assert table.stats.count_distinct("n", query, record=True) == NFLAGGED
         cached_table.update({"label": "l0"}, {"flag": False}, restat=False)
         # The recorded row is now stale and replacing it needs UPDATE.
         assert table.stats.count_distinct("n", query, record=True) == NFLAGGED - 1
     finally:
-        web.conn.close()
+        table._db.conn.close()
+
+
+def test_a_failed_recording_does_not_discard_the_callers_work(
+    cached_table, config, webserver_role
+):
+    """
+    A recording that fails for want of UPDATE must not roll back what the
+    caller's own transaction wrote before it, nor let what it wrote after it
+    commit alone.
+    """
+    import uuid
+
+    query = {"flag": True}
+    marker = "test_marker_%s" % uuid.uuid4().hex[:8]
+    cached_table._execute(SQL("CREATE TABLE {0} (k integer)").format(Identifier(marker)))
+    try:
+        cached_table._execute(SQL("GRANT SELECT, INSERT ON TABLE {0} TO {1}").format(
+            Identifier(marker), Identifier(webserver_role)))
+        table = _webserver_handle(cached_table, config, webserver_role)
+        try:
+            assert table.stats.count_distinct("n", query, record=True) == NFLAGGED
+            cached_table.update({"label": "l0"}, {"flag": False}, restat=False)
+            inserter = SQL("INSERT INTO {0} VALUES (%s)").format(Identifier(marker))
+            with DelayCommit(table):
+                table._execute(inserter, [1])
+                assert table.stats.count_distinct("n", query, record=True) == NFLAGGED - 1
+                table._execute(inserter, [2])
+        finally:
+            table._db.conn.close()
+        cur = cached_table._execute(SQL("SELECT k FROM {0} ORDER BY k").format(Identifier(marker)))
+        assert [row[0] for row in cur] == [1, 2]
+    finally:
+        cached_table._execute(SQL("DROP TABLE {0}").format(Identifier(marker)))
 
 
 @pytest.mark.parametrize("isolation,nested,recorded", [
     ("REPEATABLE READ", True, False),
-    ("READ COMMITTED", True, True),
+    ("READ COMMITTED", True, False),
     ("REPEATABLE READ", False, True),
 ])
 def test_recording_from_an_older_snapshot(
@@ -1742,9 +1790,9 @@ def test_recording_from_an_older_snapshot(
 ):
     """
     Under REPEATABLE READ inside an open transaction every statement sees the
-    transaction's snapshot, so the generation check cannot see a later write
-    and recording is skipped.  On its own the recording transaction is started
-    READ COMMITTED, and records.
+    transaction's snapshot, so the generation check cannot see a later write;
+    a reader records only in a transaction of its own, which it starts READ
+    COMMITTED, whatever the session default.
     """
     query = {"n": {"$lt": 10}}
     reader = twin(cached_table, other_handle)
@@ -1831,3 +1879,184 @@ def test_a_skipped_recording_does_not_change_the_answer(cached_table, other_hand
     assert cached_table.stats._has_stats(Json(["flag"]), Json([]), Json([]), None)
     assert answers == expected
     assert answers["column_counts"] == {True: NFLAGGED, False: 200 - NFLAGGED}
+
+
+def _run(fn, failures):
+    """``fn`` in a thread, its exception (if any) appended to ``failures``."""
+    def body():
+        try:
+            fn()
+        except Exception as err:  # pragma: no cover - reported by the caller
+            failures.append(err)
+    thread = threading.Thread(target=body)
+    thread.start()
+    return thread
+
+
+def test_recording_inside_callers_transactions_does_not_deadlock_their_writes(
+    cached_table, other_handle
+):
+    """
+    Two callers each record on a miss and then write disjoint rows, all in
+    their own transactions.  A shared lock kept from the recording would make
+    each write's exclusive lock wait for the other: a deadlock.
+    """
+    other = twin(cached_table, other_handle)
+    other.stats.saving = True
+    barrier = threading.Barrier(2, timeout=TIMEOUT)
+    failures = []
+
+    def caller(table, i):
+        def body():
+            with DelayCommit(table):
+                table.stats.count({"n": i}, record=True)
+                table.stats.max("x", {"n": i})
+                barrier.wait()
+                table.update({"label": "l%d" % i}, {"x": 0.25}, restat=False)
+        return body
+
+    threads = [_run(caller(cached_table, 1), failures), _run(caller(other, 2), failures)]
+    for thread in threads:
+        thread.join(TIMEOUT)
+    assert not any(thread.is_alive() for thread in threads)
+    assert not failures, failures
+
+
+def test_insert_many_reindexing_does_not_deadlock_a_refresh(cached_table, other_handle):
+    """
+    Dropping the primary key locks the live table; the refresh, holding the
+    stats lock, waits to read it.  The writer must hold the stats lock before
+    it touches the table, so that the refresh waits for it instead.
+    """
+    writer = twin(cached_table, other_handle)
+    original = writer.drop_pkeys
+    reached, go = threading.Event(), threading.Event()
+
+    def pause(*args, **kwds):
+        result = original(*args, **kwds)
+        reached.set()
+        go.wait(TIMEOUT)
+        return result
+
+    writer.drop_pkeys = pause
+    failures = []
+    write = _run(lambda: writer.insert_many(
+        [sample_row(1000 + i) for i in range(3)], reindex=True, restat=False), failures)
+    refresh = None
+    try:
+        assert reached.wait(TIMEOUT)
+        pid = cached_table.conn.info.backend_pid
+        refresh = _run(cached_table.stats.refresh_stats, failures)
+        _wait_until_waiting(pid)
+    finally:
+        go.set()
+        write.join(TIMEOUT)
+        if refresh is not None:
+            refresh.join(TIMEOUT)
+    assert not write.is_alive() and not refresh.is_alive()
+    assert not failures, failures
+
+
+def test_an_update_does_not_deadlock_a_drop_column(cached_table, other_handle):
+    """
+    Both pass their preflight; the update then holds its row locks, and
+    drop_column waits for them in ALTER TABLE.  The update must already hold
+    the stats lock by then, so that drop_column waits for it first instead.
+    """
+    cached_table.add_column("spare", "integer")
+    writer = twin(cached_table, other_handle)
+    dropper_checked, dropper_go = threading.Event(), threading.Event()
+    writer_reached, writer_go = threading.Event(), threading.Event()
+
+    original_check = cached_table._check_locks
+
+    def check_then_pause(*args, **kwds):
+        result = original_check(*args, **kwds)
+        dropper_checked.set()
+        dropper_go.wait(TIMEOUT)
+        return result
+
+    original_break = writer._break_order
+
+    def pause_then_break(*args, **kwds):
+        writer_reached.set()
+        writer_go.wait(TIMEOUT)
+        return original_break(*args, **kwds)
+
+    cached_table._check_locks = check_then_pause
+    writer._break_order = pause_then_break
+    failures = []
+    drop = _run(lambda: cached_table.drop_column("spare", force=True), failures)
+    write = None
+    try:
+        assert dropper_checked.wait(TIMEOUT)
+        write = _run(lambda: writer.update({"label": "l1"}, {"x": 0.25}, restat=False), failures)
+        assert writer_reached.wait(TIMEOUT)
+        pid = cached_table.conn.info.backend_pid
+        dropper_go.set()
+        _wait_until_waiting(pid)
+    finally:
+        dropper_go.set()
+        writer_go.set()
+        drop.join(TIMEOUT)
+        if write is not None:
+            write.join(TIMEOUT)
+        del cached_table._check_locks
+    assert not drop.is_alive() and not write.is_alive()
+    assert not failures, failures
+    assert "spare" not in cached_table.search_cols
+
+
+def _small_table(table_factory, values):
+    table = table_factory()
+    table.insert_many([dict(sample_row(i), n=v) for i, v in enumerate(values)])
+    table.stats.saving = True
+    return table
+
+
+def _values_counts(table, constraint, buckets=None):
+    _, data = table.stats._get_values_counts(
+        ["n"], constraint, False, {"n": str}, {"n": lambda v: "n=%s" % v}, "?",
+        buckets=buckets)
+    return {key: value["count"] for key, value in data.items()}
+
+
+def test_a_family_answer_is_not_mixed_with_a_later_cache(
+    table_factory, config, monkeypatch
+):
+    """
+    The reader's family is built from the data before a write and is not
+    stored; the writer then stores the family for the data after it.  The
+    answer must be one or the other, never both merged.
+    """
+    from psycodict.database import PostgresDatabase
+
+    table = _small_table(table_factory, [1, 2, 2])
+    other = PostgresDatabase(config=config)
+    try:
+        reader = other[table.search_table]
+        reader.stats.saving = True
+        original = reader.stats._compute_stats
+
+        def compute_then_write(*args, **kwds):
+            rows = list(original(*args, **kwds))
+            table.update({"n": 1}, {"n": 3}, restat=False)
+            table.stats.add_stats(["n"])
+            return rows
+
+        monkeypatch.setattr(reader.stats, "_compute_stats", compute_then_write)
+        answer = _values_counts(reader, {})
+    finally:
+        other.conn.close()
+    assert answer in ({"1": 1, "2": 2}, {"2": 2, "3": 1})
+
+
+def test_an_unstored_bucket_answer_keeps_the_constraint(table_factory, other_handle):
+    table = _small_table(table_factory, [1, 2, 2])
+    reader = twin(table, other_handle)
+    reader.stats.saving = True
+    reader._execute(SQL(
+        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+    with DelayCommit(reader):  # nothing can be recorded here
+        answer = _values_counts(reader, {"n": 1}, buckets={"n": ["1", "2"]})
+    assert answer == {"1": 1}
