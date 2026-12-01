@@ -505,13 +505,14 @@ hardening standalone use; the highlights:
   `ANALYZE` run, previous table kept as an `_oldN` backup. **The ids change.**
   A table already ordered reports nothing to do unless `force=True`.
   Writes through psycodict wait for a running resort rather than being lost
-  in its swap.
+  in its swap, and `rewrite()` reads and applies its rows in one locked
+  transaction, so a resort cannot renumber the ids in between.
   `reload_revert()` now marks an `id_ordered` table `out_of_order`, since the
   restored rows' order state is not kept with the backup. An id-ordered sort
   may end in an ascending `id` but not contain a descending one, which
   `set_sort`, `resort` and an ordered `metafile` now refuse. If an enclosing
-  transaction rolls back (including through a failed commit or an aborted
-  `staged()` block), table objects stop claiming the order it undid and get
+  transaction rolls back (including through a failed commit, an aborted
+  `staged()` block or a lost connection), table objects stop claiming the order it undid and get
   back their previous sort; `resort()` reads the sort and order flags from
   `meta_tables`, and is no longer available on a staged handle.
 - **Row-level writes no longer resort.** `resort=True` on `insert_many`,

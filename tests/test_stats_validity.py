@@ -1728,6 +1728,43 @@ def test_a_write_committed_during_a_resort_survives_it(
         assert live.lucky({"label": "l3"}, "n") == 30
 
 
+def test_a_rewrite_applies_to_the_rows_it_read_despite_a_resort(
+    db, table_factory, other_handle
+):
+    """
+    rewrite() exports rows by id and applies the file by id; a resort
+    renumbering in between would make it update whichever rows now hold
+    those ids.  The resort waits for the whole rewrite instead.
+    """
+    table = table_factory(columns=[("n", "integer"), ("label", "text")], sort=["n"])
+    table.insert_many([{"n": 4, "label": "l1"}, {"n": 2, "label": "l2"}, {"n": 3, "label": "l3"}])
+    resorter = twin(table, other_handle)
+    reached, go = threading.Event(), threading.Event()
+    _pause(table, "update_from_file", reached, go, after=False)
+    failures = []
+    rewrite_thread = _in_thread(
+        lambda: table.rewrite(
+            lambda rec: dict(rec, n=rec["n"] + 10), query={"label": "l1"}, restat=False
+        ),
+        failures,
+    )
+    resort_thread = None
+    try:
+        assert reached.wait(TIMEOUT)
+        resort_thread = _in_thread(resorter.resort, failures)
+        _wait_until_waiting(other_handle.conn.info.backend_pid)
+    finally:
+        go.set()
+        rewrite_thread.join(TIMEOUT)
+        if resort_thread is not None:
+            resort_thread.join(TIMEOUT)
+    assert not rewrite_thread.is_alive() and not resort_thread.is_alive()
+    assert not failures, failures
+    live = db[table.search_table]
+    rows = [(rec["n"], rec["label"]) for rec in live.search({}, ["n", "label"], sort=["n"])]
+    assert rows == [(2, "l2"), (3, "l3"), (14, "l1")]
+
+
 def test_a_writer_waits_for_a_reload_swap_without_deadlock(cached_table, other_handle, tmp_path):
     """
     The writer takes the stats lock before touching the live table, so it

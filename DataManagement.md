@@ -296,7 +296,8 @@ If a transaction enclosing the resort (or a `set_sort`) rolls back, the table
 objects stop claiming the order the rollback undid, get their previous sort
 back, and `db[name]` is again the object registered before the swap.  This
 holds whichever way the transaction ends: an exception in a `DelayCommit`, a
-failed statement, an aborted `staged()` block, or a commit that fails.
+failed statement, an aborted `staged()` block, a commit that fails, or a
+connection that is lost and replaced.
 
 The earlier in-place implementation renumbered every id with an `UPDATE`, which
 stalled replication and left the rows in their old physical order (defeating the
