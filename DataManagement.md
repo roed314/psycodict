@@ -281,7 +281,10 @@ companions are rebuilt, `ANALYZE` is run, and the previous table is kept as a
 `name_old<n>` backup.  **The ids change** — anything outside psycodict that
 stored them as durable identifiers must be updated — and the operation needs
 temporary disk space for the replacement, its indexes, the dump and the backup.
-By default a table already marked ordered reports that there is nothing to do
+The export and the swap run in one transaction holding the lock every
+psycodict writer takes first, so a write through psycodict waits for the
+resort instead of being discarded by the swap (raw SQL writes are not held
+out).  By default a table already marked ordered reports that there is nothing to do
 (judged from the sort and flags in `meta_tables`, not from the table object's
 cached copies, and the rebuild follows that stored sort); pass
 `force=True` to rebuild anyway.  A sort may end in an ascending `id`

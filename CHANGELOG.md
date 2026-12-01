@@ -504,6 +504,8 @@ hardening standalone use; the highlights:
   key, indexes, constraints, grants and counts/stats companions rebuilt,
   `ANALYZE` run, previous table kept as an `_oldN` backup. **The ids change.**
   A table already ordered reports nothing to do unless `force=True`.
+  Writes through psycodict wait for a running resort rather than being lost
+  in its swap.
   `reload_revert()` now marks an `id_ordered` table `out_of_order`, since the
   restored rows' order state is not kept with the backup. An id-ordered sort
   may end in an ascending `id` but not contain a descending one, which

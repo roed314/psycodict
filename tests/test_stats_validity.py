@@ -1657,6 +1657,108 @@ def test_a_resort_and_a_refresh_on_another_connection_both_finish(
     assert live.stats.count({"flag": True}) == live.stats._slow_count({"flag": True}, record=False)
 
 
+def _pause(obj, name, reached, go, after=True):
+    """
+    Wrap ``obj.name`` so that it signals ``reached`` and waits for ``go``,
+    after (or before) running.
+    """
+    original = getattr(obj, name)
+
+    def paused(*args, **kwds):
+        if not after:
+            reached.set()
+            go.wait(TIMEOUT)
+        result = original(*args, **kwds)
+        if after:
+            reached.set()
+            go.wait(TIMEOUT)
+        return result
+
+    setattr(obj, name, paused)
+
+
+def _in_thread(fn, failures):
+    def body():
+        try:
+            fn()
+        except Exception as err:  # pragma: no cover - reported by the caller
+            failures.append(err)
+    thread = threading.Thread(target=body)
+    thread.start()
+    return thread
+
+
+@pytest.mark.parametrize("write", ["insert", "update"])
+def test_a_write_committed_during_a_resort_survives_it(
+    cached_table, other_handle, write
+):
+    """
+    A write arriving after resort() has exported the rows must not be
+    discarded by the swap of that export: it waits for the resort instead.
+    """
+    name = cached_table.search_table
+    writer = twin(cached_table, other_handle)
+    reached, go = threading.Event(), threading.Event()
+    _pause(cached_table, "copy_to", reached, go)
+    failures = []
+
+    def run_write():
+        if write == "insert":
+            writer.insert_many([{"label": "new", "n": 99}], restat=False)
+        else:
+            writer.update({"label": "l3"}, {"n": 30}, restat=False)
+
+    resort_thread = _in_thread(cached_table.resort, failures)
+    write_thread = None
+    try:
+        assert reached.wait(TIMEOUT)
+        write_thread = _in_thread(run_write, failures)
+        _wait_until_waiting(other_handle.conn.info.backend_pid)
+    finally:
+        go.set()
+        resort_thread.join(TIMEOUT)
+        if write_thread is not None:
+            write_thread.join(TIMEOUT)
+    assert not resort_thread.is_alive() and not write_thread.is_alive()
+    assert not failures, failures
+    live = other_handle[name]
+    if write == "insert":
+        assert live.lucky({"label": "new"}, "n") == 99
+    else:
+        assert live.lucky({"label": "l3"}, "n") == 30
+
+
+def test_a_writer_waits_for_a_reload_swap_without_deadlock(cached_table, other_handle, tmp_path):
+    """
+    The writer takes the stats lock before touching the live table, so it
+    queues behind a reload holding that lock instead of holding a row lock
+    the reload's renames need.
+    """
+    name = cached_table.search_table
+    searchfile = str(tmp_path / "data.txt")
+    cached_table.copy_to(searchfile)
+    writer = twin(cached_table, other_handle)
+    reached, go = threading.Event(), threading.Event()
+    _pause(cached_table, "_swap_in_tmp", reached, go, after=False)
+    failures = []
+    reload_thread = _in_thread(lambda: cached_table.reload(searchfile, restat=False), failures)
+    write_thread = None
+    try:
+        assert reached.wait(TIMEOUT)
+        write_thread = _in_thread(
+            lambda: writer.update({"label": "l3"}, {"n": 30}, restat=False), failures
+        )
+        _wait_until_waiting(other_handle.conn.info.backend_pid)
+    finally:
+        go.set()
+        reload_thread.join(TIMEOUT)
+        if write_thread is not None:
+            write_thread.join(TIMEOUT)
+    assert not reload_thread.is_alive() and not write_thread.is_alive()
+    assert not failures, failures
+    assert other_handle[name].lucky({"label": "l3"}, "n") == 30
+
+
 def test_a_restat_reload_keeps_the_imported_stat_families(db, table_factory, tmp_path):
     """
     A refresh of loaded cache files rebuilds the families the *file* lists,

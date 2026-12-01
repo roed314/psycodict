@@ -2044,7 +2044,10 @@ class PostgresTable(PostgresBase):
         backup so the operation can be reverted with ``reload_revert``.
 
         **The ids change.**  Anything outside psycodict that stored these ids
-        as durable identifiers must be updated.  The operation needs temporary
+        as durable identifiers must be updated.  The export and the swap run
+        in one transaction holding the lock psycodict's writers take first,
+        so writes through psycodict wait for the resort rather than being
+        lost in the swap; raw SQL writes are not held out.  The operation needs temporary
         disk space for the replacement table, its indexes, the dump file and
         the backup.
 
@@ -2065,47 +2068,56 @@ class PostgresTable(PostgresBase):
         ``True`` if the table was rebuilt, ``False`` if it was already ordered
         and ``force`` was not set.
         """
-        # The stored sort and flags, since a rolled-back transaction can leave
-        # the cached ones describing an order the table does not have.
-        sort, self._id_ordered, self._out_of_order = self._execute(
-            SQL("SELECT sort, id_ordered, out_of_order FROM meta_tables WHERE name = %s"),
-            [self.search_table],
-            silent=True,
-        ).fetchone()
-        self._set_sort(sort)
-        if not self._id_ordered:
-            raise ValueError(
-                "%s is not id_ordered; call set_sort() to give it a sort before "
-                "resorting" % (self.search_table,)
-            )
-        if self._sort is None:
-            raise ValueError(
-                "%s has no configured sort to order by" % (self.search_table,)
-            )
-        if not self._out_of_order and not force:
-            print(
-                "%s is already ordered; pass force=True to rebuild anyway"
-                % (self.search_table,)
-            )
-            return False
-        logid = self._check_locks("resort")
+        logid = None
         aborted = True
-        # Dumped without ids, then reloaded: reload clones a fresh table,
-        # loads the rows, calls _generate_sorted_ids to renumber them in sort
-        # order, and swaps -- so grants, indexes, the backup and ANALYZE all
-        # come from the one replacement path rather than being duplicated here.
         datafile = tempfile.NamedTemporaryFile("w", delete=False)
         datafile.close()
         try:
-            now = time.time()
-            self.copy_to(datafile.name, include_id=False)
-            self.reload(datafile.name, resort=True, final_swap=True)
+            # One transaction from before the export to after the swap,
+            # holding the lock every library writer takes first: a write
+            # committed after the export would otherwise vanish in the swap.
+            # Raw SQL writes bypass it, as they bypass _check_locks.
+            with self._writing(silence=True):
+                # The stored sort and flags, since a rolled-back transaction
+                # can leave the cached ones describing an order the table does
+                # not have.
+                sort, self._id_ordered, self._out_of_order = self._execute(
+                    SQL("SELECT sort, id_ordered, out_of_order FROM meta_tables WHERE name = %s"),
+                    [self.search_table],
+                    silent=True,
+                ).fetchone()
+                self._set_sort(sort)
+                if not self._id_ordered:
+                    raise ValueError(
+                        "%s is not id_ordered; call set_sort() to give it a sort before "
+                        "resorting" % (self.search_table,)
+                    )
+                if self._sort is None:
+                    raise ValueError(
+                        "%s has no configured sort to order by" % (self.search_table,)
+                    )
+                if not self._out_of_order and not force:
+                    print(
+                        "%s is already ordered; pass force=True to rebuild anyway"
+                        % (self.search_table,)
+                    )
+                    return False
+                logid = self._check_locks("resort")
+                # Dumped without ids, then reloaded: reload clones a fresh
+                # table, loads the rows, calls _generate_sorted_ids to renumber
+                # them in sort order, and swaps -- so grants, indexes, the
+                # backup and ANALYZE all come from the one replacement path
+                # rather than being duplicated here.
+                now = time.time()
+                self.copy_to(datafile.name, include_id=False)
+                self.reload(datafile.name, resort=True, final_swap=True)
             print("Resorted %s in %.3f secs" % (self.search_table, time.time() - now))
             aborted = False
             return True
         finally:
             os.unlink(datafile.name)
-            self._log_db_change("resort", logid=logid, aborted=aborted)
+            if logid is not None:
+                self._log_db_change("resort", logid=logid, aborted=aborted)
 
     def _set_ordered(self):
         """
