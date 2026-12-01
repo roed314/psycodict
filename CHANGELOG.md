@@ -410,15 +410,18 @@ hardening standalone use; the highlights:
   copy already said so is a transition skipped on stale information; the row
   lock that `UPDATE` takes is also what serializes a refresh against concurrent
   writers, a refresh now claiming the row before it rebuilds anything rather
-  than only restoring it at the end. A value computed on a miss (by
-  `count`, `count_distinct`, `max`/`min`/`sum`, `random`, `add_stats` or
-  `add_numstats`) is recorded only if the `meta_tables` row's `xmin` is
+  than only restoring it at the end. A value a reader computes on a miss (by
+  `count`, `count_distinct`, `max`/`min`/`sum`, `random`, or a family built
+  for `column_counts`, `numstats` or `_get_values_counts`) is recorded only
+  in a transaction of its own, only if the `meta_tables` row's `xmin` is
   unchanged since before it was computed, checked under READ COMMITTED and a
-  shared per-table advisory lock that every write of the row takes
-  exclusively first, so a slow count cannot overwrite a refresh that committed
-  while it ran, and writers and refreshes take their locks in one order.
-  When recording is skipped the call still answers from what it computed,
-  including `column_counts` and `numstats` for a family it had to build.
+  shared per-table advisory lock, so a slow count cannot overwrite a refresh
+  that committed while it ran. Every write takes that lock exclusively before
+  touching the table, so writers and refreshes take their locks in one order.
+  When recording is skipped, or fails for want of privileges, the call still
+  answers from what it computed, and a failed recording never rolls back a
+  caller's transaction. An explicit `add_stats` or `add_numstats` is a write
+  and takes the lock before computing.
 - **Every replacement and bulk path makes its validity transition, in the
   transaction that does the work.** `update_from_file` (in place or not),
   `rewrite`, `reload`, `reload_all`, `reload_revert` and the staged swaps could
