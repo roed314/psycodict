@@ -190,14 +190,20 @@ transaction of the reader's own, started READ COMMITTED, holding the shared
 side of a per-table advisory lock, so no write commits between them; a reader
 that finds the lock taken skips recording rather than waiting.  Inside a
 caller's transaction a reader records nothing unless that transaction already
-holds the exclusive side (it is then the writer), and a recording that fails
+holds the exclusive side (it is then the writer) and its snapshot is current
+(READ COMMITTED, or it has written the `meta_tables` row itself), and a
+recording that fails
 -- the webserver role may insert into the caches but not update them -- is
 dropped only in a transaction of the reader's own, and raised in a caller's.
 Skipping a recording never changes an answer: the scalar paths return what
 they computed, and the family readers answer from the families computed for
 the call alone, never merged with a read of the cache.  An explicit
-`add_stats` or `add_numstats` is a write: it takes the exclusive lock before
-computing.
+`add_stats` or `add_numstats` is a write: before reading anything it takes the
+exclusive lock and locks the `meta_tables` row, which every data write
+updates, so from a REPEATABLE READ snapshot older than the last write it
+raises a serialization failure instead of storing a stale family.  A family
+with no rows is recorded as a total of 0, so that it is known to be empty
+rather than missing.
 
 The lock order is: a transaction that changes a table takes the exclusive
 advisory lock before its first access to the live search table, its
@@ -206,7 +212,8 @@ advisory lock before its first access to the live search table, its
 `update_from_file` and so `rewrite`, `resort`, `set_sort`, `add_column`,
 `drop_column`, `reload`, `reload_final_swap`, `reload_revert`, the staged
 commits, `drop_table`, `rename_table`, `refresh_stats`, `add_stats`,
-`add_numstats`) take it as their first statement, and every helper that
+`add_numstats`, `add_stats_auto`, `_clear_stats_counts`) take it as their
+first statement, and every helper that
 writes the `meta_tables` row also takes it (it is reentrant), so a write that
 has locked the table never waits for it afterwards.
 

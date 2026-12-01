@@ -14,6 +14,7 @@ import pytest
 from psycopg.sql import SQL, Identifier
 
 from psycodict.database import PostgresDatabase
+from psycodict.encoding import Json
 from psycodict.validation import InvalidDefinitionError
 
 
@@ -439,3 +440,55 @@ def test_the_stats_recorder_lock_ignores_quote_all_identifiers(
     finally:
         writer._execute(SQL("RESET quote_all_identifiers"))
         other.conn.close()
+
+
+def test_stats_builds_and_clears_stay_in_the_selected_schema(shadowed_pair):
+    """
+    A writer's build (row lock on meta_tables, an empty family recorded as a
+    zero total), add_stats_auto and _clear_stats_counts all act on this
+    schema's relations, not on the same-named ones in public.
+    """
+    mine, public = shadowed_pair
+    name = mine.search_table
+
+    def rows(table, suffix):
+        return table._execute(
+            SQL("SELECT count(*) FROM {0}").format(Identifier(name + suffix))
+        ).fetchone()[0]
+
+    public.stats.saving = True
+    public.stats.add_stats(["flag"])
+    before = (rows(public, "_stats"), rows(public, "_counts"))
+
+    mine.stats.saving = True
+    mine.stats.add_stats(["flag"], {"n": -5})
+    totals = mine._execute(
+        SQL("SELECT value FROM {0} WHERE stat = 'total' AND constraint_values = %s").format(
+            Identifier(name + "_stats")
+        ),
+        [Json([-5])],
+    ).fetchall()
+    assert [row[0] for row in totals] == [0]
+    mine.stats.add_stats_auto(cols=["flag"], threshold=10)
+    assert rows(mine, "_stats") > 0
+    mine.stats._clear_stats_counts()
+    assert (rows(mine, "_stats"), rows(mine, "_counts")) == (0, 0)
+    assert (rows(public, "_stats"), rows(public, "_counts")) == before
+
+
+def test_a_writers_own_row_write_is_read_in_the_selected_schema(shadowed_pair):
+    """
+    Under REPEATABLE READ a lock holder records only once it has written its
+    own meta_tables row; that row is this schema's, not public's.
+    """
+    from psycodict.utils import DelayCommit
+
+    mine, public = shadowed_pair
+    with DelayCommit(mine):
+        mine._execute(SQL("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+        mine._lock_stats_recorders(mine.search_table)
+        mine._set_stats_valid(True)
+        generation = mine.stats._cache_generation()
+        with mine.stats._recording_transaction() as own:
+            assert not own
+            assert mine.stats._may_record(generation, own)
