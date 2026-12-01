@@ -415,6 +415,46 @@ class PostgresBase():
                 self.conn.commit()
         return cur
 
+    def _lock_stats_recorders(self, search_table):
+        """
+        Take, until this transaction ends, the exclusive side of the advisory
+        lock that a reader holds shared while it checks and records a cached
+        value (see :meth:`PostgresStatsTable._may_record`).
+
+        The lock order is: a transaction that changes ``search_table`` takes
+        this lock before its first access to the live table, its
+        ``meta_tables`` row or its counts and stats relations (see
+        :meth:`PostgresTable._writing`).  Every helper that writes the row
+        also takes it first; advisory transaction locks are reentrant.  An
+        advisory lock rather than a row lock because ``SELECT ... FOR SHARE``
+        needs ``UPDATE``, and the webserver role has only ``SELECT`` there.
+        """
+        self._execute(
+            SQL("SELECT pg_advisory_xact_lock(hashtext('psycodict.stats'), hashtext(%s))"),
+            [self._stats_lock_key(search_table)],
+            silent=True,
+        )
+
+    def _stats_lock_key(self, search_table):
+        """
+        The text hashed into the second key of :meth:`_lock_stats_recorders`.
+
+        Advisory locks span schemas, so it names the schema too.  Built from
+        the raw names, length-prefixed, so every session derives the same key
+        whatever its settings (``quote_ident`` follows ``quote_all_identifiers``).
+        """
+        schema = self._db.schema
+        return "%d:%s%s" % (len(schema), schema, search_table)
+
+    def _write_meta_row(self, search_table, statement, values, silent=None):
+        """
+        Execute ``statement``, which writes ``search_table``'s ``meta_tables``
+        row, after :meth:`_lock_stats_recorders` and in its transaction.
+        """
+        with DelayCommit(self):
+            self._lock_stats_recorders(search_table)
+            return self._execute(statement, values, silent=silent)
+
     def _table_exists(self, tablename):
         """
         Check whether the specified table exists
@@ -423,22 +463,47 @@ class PostgresBase():
 
         - ``tablename`` -- a string, the name of the table
         """
-        cur = self._execute(SQL("SELECT 1 FROM pg_tables where tablename=%s"), [tablename], silent=True)
+        cur = self._execute(
+            SQL("SELECT 1 FROM pg_tables WHERE schemaname = %s AND tablename = %s"),
+            [self._db.schema, tablename],
+            silent=True,
+        )
         return cur.fetchone() is not None
 
     def _all_tablenames(self):
         """
         Return all (postgres) table names in the database
         """
-        return [rec[0] for rec in self._execute(SQL("SELECT tablename FROM pg_tables ORDER BY tablename"), silent=True)]
+        return [
+            rec[0]
+            for rec in self._execute(
+                SQL("SELECT tablename FROM pg_tables WHERE schemaname = %s ORDER BY tablename"),
+                [self._db.schema],
+                silent=True,
+            )
+        ]
 
     def _get_locks(self):
-        return self._execute(SQL(
-            "SELECT t.relname, l.mode, l.pid, age(clock_timestamp(), a.backend_start) "
-            "FROM pg_locks l "
-            "JOIN pg_stat_all_tables t ON l.relation = t.relid JOIN pg_stat_activity a ON l.pid = a.pid "
-            "WHERE l.granted AND t.schemaname <> 'pg_toast'::name AND t.schemaname <> 'pg_catalog'::name"
-        ))
+        """
+        The granted locks on relations in this database's schema.
+
+        Filtered to that schema in SQL, because the caller has only the
+        relation name to go on: a lock on ``other_schema.same_name`` would
+        otherwise be reported as a lock on this schema's ``same_name``, and
+        ``_check_locks`` would refuse a write that nothing is blocking.  Another
+        session's temporary table of the same name does the same thing.
+        Equality with the schema also subsumes the old exclusions of
+        ``pg_toast`` and ``pg_catalog``.
+        """
+        return self._execute(
+            SQL(
+                "SELECT t.relname, l.mode, l.pid, age(clock_timestamp(), a.backend_start) "
+                "FROM pg_locks l "
+                "JOIN pg_stat_all_tables t ON l.relation = t.relid JOIN pg_stat_activity a ON l.pid = a.pid "
+                "WHERE l.granted AND t.schemaname = %s"
+            ),
+            [self._db.schema],
+        )
 
     def _table_locked(self, tablename, types="all"):
         """
@@ -535,15 +600,18 @@ class PostgresBase():
         """
         if tablename:
             cur = self._execute(
-                SQL("SELECT 1 FROM pg_indexes WHERE indexname = %s AND tablename = %s"),
-                [indexname, tablename],
+                SQL(
+                    "SELECT 1 FROM pg_indexes "
+                    "WHERE schemaname = %s AND indexname = %s AND tablename = %s"
+                ),
+                [self._db.schema, indexname, tablename],
                 silent=True,
             )
             return cur.fetchone() is not None
         else:
             cur = self._execute(
-                SQL("SELECT tablename FROM pg_indexes WHERE indexname=%s"),
-                [indexname],
+                SQL("SELECT tablename FROM pg_indexes WHERE schemaname = %s AND indexname = %s"),
+                [self._db.schema, indexname],
                 silent=True,
             )
             table = cur.fetchone()
@@ -560,7 +628,13 @@ class PostgresBase():
 
         - ``name`` -- a string, the name of the relation
         """
-        cur = self._execute(SQL("SELECT 1 FROM pg_class where relname = %s"), [name])
+        cur = self._execute(
+            SQL(
+                "SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = %s AND c.relname = %s"
+            ),
+            [self._db.schema, name],
+        )
         return cur.fetchone() is not None
 
     def _constraint_exists(self, constraintname, tablename=None):
@@ -582,9 +656,9 @@ class PostgresBase():
             cur = self._execute(
                 SQL(
                     "SELECT 1 from information_schema.table_constraints "
-                    "WHERE table_name=%s and constraint_name=%s"
+                    "WHERE table_schema = %s AND table_name = %s AND constraint_name = %s"
                 ),
-                [tablename, constraintname],
+                [self._db.schema, tablename, constraintname],
                 silent=True,
             )
             return cur.fetchone() is not None
@@ -592,9 +666,9 @@ class PostgresBase():
             cur = self._execute(
                 SQL(
                     "SELECT table_name from information_schema.table_constraints "
-                    "WHERE constraint_name=%s"
+                    "WHERE table_schema = %s AND constraint_name = %s"
                 ),
-                [constraintname],
+                [self._db.schema, constraintname],
                 silent=True,
             )
             table = cur.fetchone()
@@ -608,8 +682,8 @@ class PostgresBase():
         Lists built index names on the search table ``tablename``
         """
         cur = self._execute(
-            SQL("SELECT indexname FROM pg_indexes WHERE tablename = %s"),
-            [tablename],
+            SQL("SELECT indexname FROM pg_indexes WHERE schemaname = %s AND tablename = %s"),
+            [self._db.schema, tablename],
             silent=True,
         )
         return [elt[0] for elt in cur]
@@ -629,9 +703,9 @@ class PostgresBase():
                 "           ON rel.oid = con.conrelid "
                 "INNER JOIN pg_catalog.pg_namespace nsp "
                 "           ON nsp.oid = connamespace "
-                "WHERE rel.relname = %s"
+                "WHERE nsp.nspname = %s AND rel.relname = %s"
             ),
-            [tablename],
+            [self._db.schema, tablename],
             silent=True,
         )
         return [elt[0] for elt in cur]
@@ -809,9 +883,9 @@ class PostgresBase():
                 cur = self._execute(
                     SQL(
                         "SELECT column_name, udt_name::regtype FROM information_schema.columns "
-                        "WHERE table_name = %s ORDER BY ordinal_position"
+                        "WHERE table_schema = %s AND table_name = %s ORDER BY ordinal_position"
                     ),
-                    [tname],
+                    [self._db.schema, tname],
                 )
             else:
                 cur = data_types[tname]
@@ -838,8 +912,11 @@ class PostgresBase():
         one about columns.
         """
         cur = self._execute(
-            SQL("SELECT column_name FROM information_schema.columns WHERE table_name = %s"),
-            [table],
+            SQL(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = %s AND table_name = %s"
+            ),
+            [self._db.schema, table],
             silent=True,
             commit=False,
         )
@@ -1492,6 +1569,8 @@ class PostgresBase():
                 )
 
         with DelayCommit(self, silence=True):
+            if meta_name == "meta_tables":
+                self._lock_stats_recorders(search_table)
             # delete the current columns
             self._execute(
                 SQL("DELETE FROM {} WHERE {} = %s").format(meta_name_sql, table_name_sql),
@@ -1551,6 +1630,8 @@ class PostgresBase():
             version = max(0, currentversion - 1)
 
         with DelayCommit(self, silence=True):
+            if meta_name == "meta_tables":
+                self._lock_stats_recorders(search_table)
             # delete current rows
             self._execute(
                 SQL("DELETE FROM {} WHERE {} = %s").format(meta_name_sql, table_name_sql),
