@@ -2048,13 +2048,14 @@ class PostgresTable(PostgresBase):
         ``True`` if the table was rebuilt, ``False`` if it was already ordered
         and ``force`` was not set.
         """
-        # The stored flags, since a rolled-back transaction can leave the
-        # cached ones claiming an order the table does not have.
-        self._id_ordered, self._out_of_order = self._execute(
-            SQL("SELECT id_ordered, out_of_order FROM meta_tables WHERE name = %s"),
+        # The stored sort and flags, since a rolled-back transaction can leave
+        # the cached ones describing an order the table does not have.
+        sort, self._id_ordered, self._out_of_order = self._execute(
+            SQL("SELECT sort, id_ordered, out_of_order FROM meta_tables WHERE name = %s"),
             [self.search_table],
             silent=True,
         ).fetchone()
+        self._set_sort(sort)
         if not self._id_ordered:
             raise ValueError(
                 "%s is not id_ordered; call set_sort() to give it a sort before "
@@ -3381,7 +3382,7 @@ class PostgresTable(PostgresBase):
         """
         # A failed write can leave the connection in an aborted transaction;
         # clear it so that the drops below can run
-        self.conn.rollback()
+        self._db._rollback()
         self.drop_tmp()
         self._log_db_change("staged", logid=logid, aborted=True)
 
@@ -3583,7 +3584,7 @@ class PostgresTable(PostgresBase):
                             for data in copy:
                                 F.write(bytes(data).decode())
                     except Exception:
-                        self.conn.rollback()
+                        self._db._rollback()
                         raise
                 print(
                     "\tExported %s in %.3f secs to %s"
@@ -3635,8 +3636,11 @@ class PostgresTable(PostgresBase):
         """
         if sort and id_ordered:
             self._require_id_orderable(sort)
-        self._set_sort(sort)
         with DelayCommit(self, silence=True):
+            self._db._on_rollback(
+                partial(self._restore_sort, self._sort_orig, self._id_ordered)
+            )
+            self._set_sort(sort)
             sort_json = Json(sort) if sort else None
             self._id_ordered = id_ordered if sort else False
             self._write_meta_row(self.search_table, SQL(
@@ -3652,6 +3656,10 @@ class PostgresTable(PostgresBase):
                 if self._id_ordered and resort:
                     self.resort()
             self._log_db_change("set_sort", sort=sort)
+
+    def _restore_sort(self, sort, id_ordered):
+        self._set_sort(sort)
+        self._id_ordered = id_ordered
 
     def set_label(self, label_col=None):
         """

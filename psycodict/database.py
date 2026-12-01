@@ -534,7 +534,9 @@ class PostgresDatabase(PostgresBase):
 
         Only a DelayCommit leaves a transaction open across statements, so
         outside one there is nothing to undo and the hook is dropped.  Hooks
-        are discarded when a DelayCommit commits.
+        are discarded at the next commit; every library-owned commit and
+        rollback goes through :meth:`_commit` and :meth:`_rollback` (or
+        DelayCommit, which does the same) so that none is missed.
         """
         if self._nocommit_stack:
             self._rollback_hooks.append(hook)
@@ -549,6 +551,22 @@ class PostgresDatabase(PostgresBase):
 
     def _committed(self):
         self._rollback_hooks = []
+
+    def _commit(self):
+        """
+        Commit, and settle the rollback hooks: dropped on success, run if the
+        commit fails (a failed commit has ended the transaction rolled back).
+        """
+        try:
+            self.conn.commit()
+        except BaseException:
+            self._rolled_back()
+            raise
+        self._committed()
+
+    def _rollback(self):
+        self.conn.rollback()
+        self._rolled_back()
 
     def reset_connection(self):
         """

@@ -275,15 +275,18 @@ companions are rebuilt, `ANALYZE` is run, and the previous table is kept as a
 stored them as durable identifiers must be updated — and the operation needs
 temporary disk space for the replacement, its indexes, the dump and the backup.
 By default a table already marked ordered reports that there is nothing to do
-(judged from `meta_tables`, not from the table object's cached flags); pass
+(judged from the sort and flags in `meta_tables`, not from the table object's
+cached copies, and the rebuild follows that stored sort); pass
 `force=True` to rebuild anyway.  A sort may end in an ascending `id`
 tie-breaker, but an id-ordered sort may not contain a descending `id` term,
 which ascending ids cannot follow: `set_sort`, `resort` and a `reload` whose
 metafile claims `id_ordered` refuse it.
 
-If a transaction enclosing the resort rolls back, the table objects stop
-claiming the order the rollback undid, and `db[name]` is again the object
-registered before the swap.
+If a transaction enclosing the resort (or a `set_sort`) rolls back, the table
+objects stop claiming the order the rollback undid, get their previous sort
+back, and `db[name]` is again the object registered before the swap.  This
+holds whichever way the transaction ends: an exception in a `DelayCommit`, a
+failed statement, an aborted `staged()` block, or a commit that fails.
 
 The earlier in-place implementation renumbered every id with an `UPDATE`, which
 stalled replication and left the rows in their old physical order (defeating the

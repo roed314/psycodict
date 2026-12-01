@@ -2686,7 +2686,7 @@ ORDER BY v.ord LIMIT %s"""
                 try:
                     self._copy_from_stdin(F, self.search_table + "_oldstats")
                 except Exception:
-                    self.conn.rollback()
+                    self._db._rollback()
                     raise
         print("Oldstats created successfully")
 

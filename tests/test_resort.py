@@ -691,3 +691,90 @@ def test_a_metafile_may_not_claim_order_by_descending_id(db, two_col_table, tmp_
             two_col_table.reload(path, metafile=metafile, resort=resort)
         assert db[two_col_table.search_table]._sort_orig == ["n"]
         assert _leftover_relations(two_col_table) == []
+
+
+# ---------------------------------------------------------------------------
+# rollback hooks live exactly as long as the transaction they describe
+# ---------------------------------------------------------------------------
+
+def _defaults(handle):
+    return [rec["n"] for rec in handle.search({}, ["n"])]
+
+
+def test_rollback_hooks_do_not_outlive_an_autocommit(db, two_col_table, tmp_path):
+    from psycodict.utils import DelayCommit
+
+    name = two_col_table.search_table
+    path = _reload_file(
+        tmp_path / "d.txt", ["n", "label", "extra"], ["integer", "text", "text"],
+        [[str(i), "l%d" % i, "e%d" % i] for i in ROW_ORDER],
+    )
+    with DelayCommit(two_col_table, final_commit=False):
+        two_col_table.reload(path, adjust_schema=True)
+    db[name].lucky({}, "n")  # commits, outside any DelayCommit
+    with pytest.raises(RuntimeError):
+        with DelayCommit(db[name]):
+            raise RuntimeError
+    assert "extra" in db[name].search_cols
+    assert db._rollback_hooks == []
+
+
+def test_a_staged_abort_withdraws_the_order_it_rolled_back(db, table_factory):
+    from psycodict.utils import DelayCommit
+
+    table = _two_out_of_order(table_factory)
+    other = table_factory()
+    name = table.search_table
+    with DelayCommit(table):
+        assert table.resort() is True
+        with pytest.raises(RuntimeError):
+            with other.staged():
+                raise RuntimeError
+    assert _stored_order_flags(table) == (True, True)
+    assert _defaults(table) == _defaults(db[name]) == [1, 2]
+
+
+def test_a_failed_commit_withdraws_the_order_it_rolled_back(db, table_factory):
+    import psycopg
+    from psycodict.utils import DelayCommit
+
+    table = _two_out_of_order(table_factory)
+    name = table.search_table
+    deferred = Identifier(name + "_deferred")
+    table._execute(SQL("CREATE TABLE {0} (v integer UNIQUE DEFERRABLE INITIALLY DEFERRED)").format(deferred))
+    try:
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            with DelayCommit(table):
+                assert table.resort() is True
+                table._execute(SQL("INSERT INTO {0} VALUES (1), (1)").format(deferred))
+        assert _stored_order_flags(table) == (True, True)
+        assert _defaults(table) == _defaults(db[name]) == [1, 2]
+        assert db._rollback_hooks == []
+    finally:
+        table._execute(SQL("DROP TABLE IF EXISTS {0}").format(deferred))
+
+
+def test_a_rolled_back_set_sort_does_not_leave_its_sort_behind(db, table_factory):
+    from test_id_order_audit import audit
+    from psycodict.utils import DelayCommit
+
+    table = table_factory(columns=[("n", "integer"), ("label", "text")], sort=["n"])
+    table.insert_many([{"n": 3, "label": "a"}, {"n": 1, "label": "c"}, {"n": 2, "label": "b"}])
+    name = table.search_table
+    with pytest.raises(RuntimeError):
+        with DelayCommit(table):
+            table.set_sort(["label"])
+            raise RuntimeError
+    assert table._sort_orig == db[name]._sort_orig == ["n"]
+    assert db[name].resort() is True
+    assert _defaults(db[name]) == [1, 2, 3]
+    assert audit.audit_table(db, name)[0] == "OK"
+
+
+def test_resort_follows_the_stored_sort_not_the_cached_one(db, table_factory):
+    table = table_factory(columns=[("n", "integer"), ("label", "text")], sort=["n"])
+    table.insert_many([{"n": 3, "label": "a"}, {"n": 1, "label": "c"}, {"n": 2, "label": "b"}])
+    table._set_sort(["label"])  # as a rollback elsewhere could leave it
+    assert table.resort() is True
+    assert table._sort_orig == ["n"]
+    assert _defaults(table) == [1, 2, 3]

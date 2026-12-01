@@ -420,12 +420,11 @@ class PostgresBase():
                 else:
                     raise
             else:
-                self.conn.rollback()
-                self._db._rolled_back()
+                self._db._rollback()
                 raise
         else:
             if commit or (commit is None and self._db._nocommit_stack == 0):
-                self.conn.commit()
+                self._db._commit()
         return cur
 
     def _lock_stats_recorders(self, search_table):
@@ -960,7 +959,7 @@ class PostgresBase():
                     for data in copy:
                         F.write(bytes(data).decode())
             except Exception:
-                self.conn.rollback()
+                self._db._rollback()
                 raise
             else:
                 if not silent:
@@ -1593,7 +1592,7 @@ class PostgresBase():
                 try:
                     self._copy_from_stdin(F, meta_name, file_cols, sep)
                 except Exception:
-                    self.conn.rollback()
+                    self._db._rollback()
                     raise
 
             version = self._get_current_meta_version(meta_name, search_table) + 1

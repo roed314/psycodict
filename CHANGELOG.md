@@ -505,8 +505,10 @@ hardening standalone use; the highlights:
   restored rows' order state is not kept with the backup. An id-ordered sort
   may end in an ascending `id` but not contain a descending one, which
   `set_sort`, `resort` and an ordered `metafile` now refuse. If an enclosing
-  `DelayCommit` rolls back, table objects stop claiming the order it undid,
-  and `resort()` is no longer available on a staged handle.
+  transaction rolls back (including through a failed commit or an aborted
+  `staged()` block), table objects stop claiming the order it undid and get
+  back their previous sort; `resort()` reads the sort and order flags from
+  `meta_tables`, and is no longer available on a staged handle.
 - **Row-level writes no longer resort.** `resort=True` on `insert_many`,
   `update`, `copy_from` or an in-place `update_from_file` now raises and points
   at `resort()`, so a small write cannot silently trigger a full-table rebuild;
