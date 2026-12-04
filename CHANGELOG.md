@@ -350,7 +350,7 @@ hardening standalone use; the highlights:
   `update_from_file` from another session, refusing with `LockError`, and the
   connection's next commit materialized the abandoned result set.  The query
   is now validated by the call and run by the first step, so errors from
-  PostgreSQL are raised there.
+  PostgreSQL are raised there. (#152)
 
 ### Release candidates
 
