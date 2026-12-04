@@ -116,12 +116,15 @@ These mutate the live table directly.  They are convenient for small edits; for 
 
 ### Locking
 
-Before mutating, each method calls `_check_locks`, which asks Postgres (via `pg_locks`) whether any *other* session holds a lock that conflicts with the operation (inserts, updates and deletes each map to their own set of conflicting lock modes).  If so, it prints the offending lock types and process ids and raises `LockError`:
+Before mutating, each method calls `_check_locks`, which asks Postgres (via `pg_locks`) whether any *other* session holds a lock that conflicts with the operation.  Inserts, updates and deletes each map to their own set of conflicting lock modes; `update_from_file`, column changes and the other operations without a set of their own treat every lock as a conflict, including the ACCESS SHARE lock of a plain read.  If so, it raises `LockError`, describing each holder as far as the connected role may see it (`pg_read_all_stats` shows other roles' sessions in full):
 
 ```
-AccessExclusiveLock   51870
-LockError: Table is locked.  Please resolve the lock by killing the above processes and try again
+LockError: Table nf_fields is locked by other sessions:
+  pid 51870: AccessShareLock held by editor from 192.0.2.10, idle in transaction, transaction open 0:41:07 (usually an unfinished search iterator: any command in that session releases it); last statement: DECLARE "3" CURSOR WITH HOLD FOR SELECT ...
+Wait for these locks to be released, or end a session with SELECT pg_terminate_backend(pid), and try again.
 ```
+
+Locks held by autovacuum are not refused.  When a lock request waits on an autovacuum for `deadlock_timeout`, Postgres cancels the autovacuum, so the operation prints a note and goes ahead.  An anti-wraparound vacuum is the exception, since Postgres does not cancel it, and it is reported like any other holder.  When the vacuum's description does not say which kind it is (a role without `pg_read_all_stats` may not see it, and the server's settings can leave it empty or clipped), `_check_locks` requests a SHARE UPDATE EXCLUSIVE lock, which readers and writers do not wait behind, and reports the vacuum if it has not given way within twice `deadlock_timeout` plus a second.
 
 Use [`db.show_locks()`](#operational-tips) to see who holds what, and resolve the conflict before retrying.
 
