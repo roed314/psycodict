@@ -11,6 +11,7 @@ joins.  Two curves reference no field row (an unknown label and a null), so
 INNER and LEFT joins genuinely differ.
 """
 import pytest
+from psycopg.pq import TransactionStatus
 
 
 @pytest.fixture
@@ -59,6 +60,13 @@ def jtables(table_factory):
 def FK(fields):
     """The join specification linking curves to fields."""
     return [("fk", "%s.label" % fields.search_table)]
+
+
+def test_unstarted_join_search_opens_no_transaction(jtables):
+    curves, fields, groups = jtables
+    it = curves.search({}, "label", join=FK(fields))
+    assert curves._db.conn.info.transaction_status == TransactionStatus.IDLE
+    assert sorted(it) == ["c1", "c2", "c3", "c4", "c5", "c8"]
 
 
 def test_join_search_basic(jtables):

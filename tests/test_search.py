@@ -11,7 +11,10 @@ recomputed with the same expression the fixture uses.
 import logging
 from decimal import Decimal
 
+import psycopg
 import pytest
+from psycopg.pq import TransactionStatus
+from psycopg.sql import SQL
 
 from conftest import sample_row
 
@@ -659,6 +662,52 @@ def test_random_sample_repeatable(filled_table):
     first = list(filled_table.random_sample(0.5, projection="n", mode="bernoulli", repeatable=42))
     second = list(filled_table.random_sample(0.5, projection="n", mode="bernoulli", repeatable=42))
     assert first == second
+
+
+# ---------------------------------------------------------------------------
+# unlimited searches: the server-side cursor is declared on the first step
+# ---------------------------------------------------------------------------
+
+def in_transaction(table):
+    return table._db.conn.info.transaction_status != TransactionStatus.IDLE
+
+
+def test_unstarted_search_opens_no_transaction(filled_table):
+    # The cursor's transaction holds ACCESS SHARE on the table until the
+    # iterator ends, so an iterator that is never started must not open it.
+    it = filled_table.search({"n": {"$lt": 10}}, "n")
+    assert not in_transaction(filled_table)
+    assert list(it) == list(range(10))
+    assert not in_transaction(filled_table)
+
+
+def test_search_with_info_declares_no_cursor_before_the_first_step(filled_table):
+    # info's count commits, and committing with the cursor declared would
+    # materialize the whole result set into it
+    info = {}
+    it = filled_table.search({"n": {"$lt": 10}}, "n", info=info)
+    assert info["number"] == 10
+    cursors = filled_table._execute(SQL("SELECT count(*) FROM pg_cursors"))
+    assert cursors.fetchone()[0] == 0
+    assert list(it) == list(range(10))
+
+
+def test_unstarted_random_sample_opens_no_transaction(filled_table):
+    it = filled_table.random_sample(1.0, projection="n", mode="system")
+    assert not in_transaction(filled_table)
+    assert sorted(it) == list(range(200))
+
+
+def test_unlimited_search_validates_on_the_call(filled_table):
+    with pytest.raises(ValueError, match="not a column"):
+        filled_table.search({"no_such_column": 1})
+
+
+def test_unlimited_search_raises_database_errors_on_the_first_step(filled_table):
+    it = filled_table.search({"n": "not a number"})
+    with pytest.raises(psycopg.DataError):
+        next(it)
+    assert not in_transaction(filled_table)
 
 
 # ---------------------------------------------------------------------------
