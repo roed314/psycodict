@@ -110,9 +110,10 @@ in the client.  Consequences you must design around:
 
 - The cursor is declared on the iterator's first step, not by `search`
   itself.  An iterator that is never started runs nothing and holds nothing;
-  `search` still validates the query when called, but errors from PostgreSQL
-  (a value of the wrong type, a statement timeout) are raised by the first
-  step.
+  `search` still validates the query when called, and copies its values, so
+  changing a list or dict you passed in afterward does not change the query.
+  Errors from PostgreSQL (a value of the wrong type, a statement timeout) are
+  raised by the first step.
 - Once declared, the cursor lives in a transaction that stays open until the
   iterator is exhausted (or explicitly closed / garbage-collected).  On
   exhaustion the iterator closes the cursor and, if nothing else in the

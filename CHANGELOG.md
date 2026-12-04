@@ -349,8 +349,8 @@ hardening standalone use; the highlights:
   one) therefore kept every operation that checks all locks, such as
   `update_from_file` from another session, refusing with `LockError`, and the
   connection's next commit materialized the abandoned result set.  The query
-  is now validated by the call and run by the first step, so errors from
-  PostgreSQL are raised there. (#152)
+  is now validated by the call, with its values copied, and run by the first
+  step, so errors from PostgreSQL are raised there. (#152)
 
 ### Release candidates
 

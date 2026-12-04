@@ -69,6 +69,14 @@ def test_unstarted_join_search_opens_no_transaction(jtables):
     assert sorted(it) == ["c1", "c2", "c3", "c4", "c5", "c8"]
 
 
+def test_unlimited_join_search_keeps_the_parameters_of_the_call(jtables):
+    curves, fields, groups = jtables
+    wanted = ["c1"]
+    it = curves.search({"label": {"$in": wanted}}, "label", join=FK(fields))
+    wanted[:] = ["c3"]
+    assert list(it) == ["c1"]
+
+
 def test_join_search_basic(jtables):
     curves, fields, groups = jtables
     F = fields.search_table

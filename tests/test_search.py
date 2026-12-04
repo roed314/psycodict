@@ -692,10 +692,37 @@ def test_search_with_info_declares_no_cursor_before_the_first_step(filled_table)
     assert list(it) == list(range(10))
 
 
-def test_unstarted_random_sample_opens_no_transaction(filled_table):
-    it = filled_table.random_sample(1.0, projection="n", mode="system")
+@pytest.mark.parametrize("mode", ["system", "bernoulli"])
+def test_unstarted_random_sample_opens_no_transaction(filled_table, mode):
+    # a ratio of 1 would hand over to search
+    it = filled_table.random_sample(0.99, projection="n", mode=mode, repeatable=0)
     assert not in_transaction(filled_table)
-    assert sorted(it) == list(range(200))
+    sample = list(it)
+    assert sample and set(sample) <= set(range(200))
+    assert not in_transaction(filled_table)
+
+
+def test_unlimited_search_keeps_the_parameters_of_the_call(filled_table):
+    # Each query runs on its iterator's first step, after the caller has
+    # reused the lists and dicts it passed: here, rewritten to match row 4.
+    allowed = [3]
+    vec = [3, 4, 3]
+    doc = {"a": [3, 6], "s": "v3", "nested": {"k": 0}}
+    info = {}
+    its = [
+        filled_table.search({"n": {"$in": allowed}}, "n", info=info),
+        filled_table.search({"vec": vec}, "n"),
+        filled_table.search({"data": doc}, "n"),
+        filled_table.search({}, "n", raw="n = ANY(%s)", raw_values=[allowed]),
+        filled_table.random_sample(0.99, {"n": {"$in": allowed}}, "n", mode="bernoulli", repeatable=0),
+    ]
+    allowed[:] = [4]
+    vec[:] = [4, 5, 4]
+    doc["a"][:] = [4, 8]
+    doc["s"] = "v4"
+    doc["nested"]["k"] = 1
+    assert info["number"] == 1
+    assert [list(it) for it in its] == [[3]] * 5
 
 
 def test_unlimited_search_validates_on_the_call(filled_table):

@@ -11,6 +11,7 @@ is specified in QueryLanguage.md and the read API in Searching.md.
 """
 import random
 import time
+from copy import deepcopy
 from itertools import islice
 
 from psycopg import Cursor, ServerCursor
@@ -821,6 +822,18 @@ class PostgresSearchTable(PostgresTable):
         else:
             return where + olo, values
 
+    def _deferred_execute(self, selecter, values, **kwds):
+        """
+        A function of no arguments that runs ``selecter`` with a server-side
+        cursor, for ``_search_iterator`` to call on its first step.
+
+        ``values`` is copied now, since it can hold lists and dicts the caller
+        passed in the query, so changing those before the first step does not
+        change the query.
+        """
+        values = deepcopy(values)
+        return lambda: self._execute(selecter, values, buffered=True, **kwds)
+
     def _search_iterator(self, cur, search_cols, projection, query="", silent=False):
         """
         Returns an iterator over the results in a cursor.
@@ -828,11 +841,11 @@ class PostgresSearchTable(PostgresTable):
         INPUT:
 
         - ``cur`` -- a psycopg cursor or a list of records, or a function of no
-          arguments returning a server-side cursor, which is called on the
-          iterator's first step.  Declaring a server-side cursor opens a
-          transaction that holds a lock on the table until the iterator is
-          exhausted or closed, so passing a function means that an iterator
-          nobody starts holds nothing.
+          arguments returning a server-side cursor (see ``_deferred_execute``),
+          which is called on the iterator's first step.  Declaring a
+          server-side cursor opens a transaction that holds a lock on the table
+          until the iterator is exhausted or closed, so passing a function
+          means that an iterator nobody starts holds nothing.
         - ``search_cols`` -- the columns in the results
         - ``projection`` -- the projection requested.
         - ``query`` -- the dictionary specifying the query (optional, only used for slow query print statements)
@@ -1151,18 +1164,10 @@ class PostgresSearchTable(PostgresTable):
             else:
                 qstr, values = built
                 selecter = SQL("SELECT {0} FROM {1}{2}").format(cols, tbl, qstr)
-
-            def execute():
-                return self._execute(
-                    selecter,
-                    values,
-                    silent=silent,
-                    buffered=(lim is None),
-                    slow_note=(self.search_table, "analyze", Q, repr(projection), lim, off),
-                )
-            # Without a limit the query is only built here, and runs on the
-            # iterator's first step (see _search_iterator).
-            return execute if lim is None else execute()
+            slow_note = (self.search_table, "analyze", Q, repr(projection), lim, off)
+            if lim is None:
+                return self._deferred_execute(selecter, values, silent=silent, slow_note=slow_note)
+            return self._execute(selecter, values, silent=silent, slow_note=slow_note)
 
         def trim_results(it, lim, off, projection):
             for rec in islice(it, off, lim + off):
@@ -1475,20 +1480,13 @@ class PostgresSearchTable(PostgresTable):
         search_cols, selecter, values = self._join_selecter(
             query, projection, join, limit=prelimit, offset=offset, sort=sort, sort_limit=limit
         )
-
-        def execute():
-            return self._execute(
-                selecter,
-                values,
-                silent=silent,
-                buffered=(prelimit is None),
-                slow_note=(self.search_table, "analyze", query, repr(projection), prelimit, offset, "join=%s" % (join,)),
-            )
+        slow_note = (self.search_table, "analyze", query, repr(projection), prelimit, offset, "join=%s" % (join,))
         if limit is None:
+            execute = self._deferred_execute(selecter, values, silent=silent, slow_note=slow_note)
             if info is not None:
                 info["number"] = self._join_count(query, join)
             return self._search_iterator(execute, search_cols, projection, query=query, silent=silent)
-        cur = execute()
+        cur = self._execute(selecter, values, silent=silent, slow_note=slow_note)
         exact_count = cur.rowcount < prelimit and (offset == 0 or cur.rowcount > 0)
         nres = offset + cur.rowcount
         # fetchmany(0) would fall back to arraysize and return a row
@@ -1768,7 +1766,7 @@ class PostgresSearchTable(PostgresTable):
                 "SELECT {0} FROM {1} TABLESAMPLE " + mode + "(%s){2}{3}"
             ).format(cols, Identifier(self.search_table), repeatable, qstr)
             return self._search_iterator(
-                lambda: self._execute(selecter, values, buffered=True),
+                self._deferred_execute(selecter, values),
                 search_cols, projection, query=query, silent=silent,
             )
 
