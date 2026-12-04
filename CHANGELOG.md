@@ -339,6 +339,19 @@ hardening standalone use; the highlights:
   Connect — no long-lived token is stored anywhere. (#113)
 - `CITATION.cff`, so GitHub renders a citation for the package. (#124)
 
+### Fixed after the first release candidates
+
+- **`LockError` says who holds the lock, and autovacuum no longer blocks a
+  write.** The error used to print bare lock modes and pids.  It now names
+  each holder's user, application, client address, state, transaction age
+  and last statement (as far as the connected role may see them), and points
+  out that a session idle in transaction is usually an unfinished search
+  iterator.  Locks held by autovacuum are no longer refused: Postgres cancels
+  an autovacuum that a lock request waits on, so `update_from_file`,
+  column changes and the other operations that treat every lock as a
+  conflict now go ahead after a note.  An anti-wraparound vacuum, which
+  Postgres does not cancel, is still reported.
+
 ### Release candidates
 
 1.0.0 is published as a sequence of release candidates first. `pip` ignores

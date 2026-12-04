@@ -1152,25 +1152,155 @@ class PostgresTable(PostgresBase):
             # lock held at that point (blocking everyone else while it queues).
             # Warn rather than raise, since these locks may well be gone by
             # the time the swap happens.
-            locks = self._table_locked(self.search_table + suffix, "all")
-            if locks:
+            tablename = self.search_table + suffix
+            waits = self._lock_holders(tablename, self._table_locked(tablename, "all"))
+            if waits:
                 print(
                     "Warning: %s is locked by other processes; the swap at "
                     "the end of the reload will block until these locks are "
-                    "released:" % (self.search_table + suffix,)
+                    "released:" % (tablename,)
                 )
-                for locktype, pid in locks:
-                    print("    %s held by pid %s" % (locktype, pid))
+                for line in waits:
+                    print("    " + line)
                 print("Use db.show_queries() and db.show_blocked() to monitor them.")
             return
         else:
             locktypes = "all"
-        locks = self._table_locked(self.search_table + suffix, locktypes)
-        if locks:
-            typelen = max(len(locktype) for (locktype, pid) in locks) + 3
-            for locktype, pid in locks:
-                print(locktype + " " * (typelen - len(locktype)) + str(pid))
-            raise LockError("Table is locked.  Please resolve the lock by killing the above processes and try again")
+        tablename = self.search_table + suffix
+        waits = self._lock_holders(tablename, self._table_locked(tablename, locktypes))
+        if waits:
+            raise LockError(
+                "Table %s is locked by other sessions:\n%s\nWait for these "
+                "locks to be released, or end a session with "
+                "SELECT pg_terminate_backend(pid), and try again."
+                % (tablename, "\n".join("  " + line for line in waits))
+            )
+
+    def _lock_holders(self, tablename, locks):
+        """
+        Describe the sessions holding the given locks, for ``_check_locks``.
+
+        INPUT:
+
+        - ``tablename`` -- the table the locks are on
+        - ``locks`` -- pairs ``(locktype, pid)``, as returned by ``_table_locked``
+
+        OUTPUT:
+
+        One line per lock that an operation would have to wait for, giving the
+        holder's user, application, client address, state, transaction age
+        and last statement, as far as this role may see them.  Locks held by
+        an autovacuum worker are left out, with a note printed instead: when a
+        lock request waits on autovacuum, Postgres cancels it after
+        ``deadlock_timeout``.  The exception is a vacuum run to prevent
+        transaction ID wraparound, which Postgres does not cancel, so its
+        locks are listed.
+        """
+        if not locks:
+            return []
+        sessions = self._lock_sessions(sorted({pid for _, pid in locks}))
+        wraparound_due = None
+        noted = set()
+        waits = []
+        for locktype, pid in locks:
+            if pid not in sessions:
+                # the session ended between the two queries
+                continue
+            user, app, client, state, age, query, autovacuum = sessions[pid]
+            if autovacuum:
+                if query is not None:
+                    wraparound = "to prevent wraparound" in query
+                else:
+                    if wraparound_due is None:
+                        wraparound_due = self._wraparound_vacuum_due(tablename)
+                    wraparound = wraparound_due
+                if wraparound:
+                    waits.append(
+                        "pid %s: %s held by an anti-wraparound autovacuum, "
+                        "which Postgres does not cancel; wait for it to finish"
+                        % (pid, locktype)
+                    )
+                elif pid not in noted:
+                    noted.add(pid)
+                    print(
+                        "Note: autovacuum (pid %s) is processing %s; Postgres "
+                        "cancels it if this operation has to wait for it."
+                        % (pid, tablename)
+                    )
+                continue
+            line = "pid %s: %s held by %s" % (pid, locktype, user or "another role")
+            if state is None and query is None:
+                waits.append(line + " (pg_read_all_stats is needed to see more of this session)")
+                continue
+            if app:
+                line += " (%s)" % app
+            if client:
+                line += " from %s" % client
+            line += ", %s" % state
+            if age is not None:
+                line += ", transaction open %s" % age
+            if state == "idle in transaction":
+                line += " (usually an unfinished search iterator: any command in that session releases it)"
+            if query:
+                query = " ".join(query.split())
+                if len(query) > 200:
+                    query = query[:200] + "..."
+                line += "; last statement: %s" % query
+            waits.append(line)
+        return waits
+
+    def _lock_sessions(self, pids):
+        """
+        A dictionary from each of the given backend pids that is still
+        connected to a tuple ``(user, application, client, state,
+        transaction_age, query, autovacuum)``.  Fields this role may not see
+        are None.
+        """
+        sessions = {}
+        for pid, user, app, client, state, age, query, autovacuum in self._execute(SQL(
+            "SELECT a.pid, a.usename, a.application_name, host(a.client_addr), a.state, "
+            "date_trunc('second', clock_timestamp() - a.xact_start), a.query, "
+            # Without pg_read_all_stats, pg_stat_activity hides the backend
+            # type of every session of another role, autovacuum included.  The
+            # progress views still list a vacuum's pid, and an autovacuum
+            # worker is the only vacuuming session that has no user.
+            "COALESCE(a.backend_type = 'autovacuum worker', "
+            "a.usesysid IS NULL AND (v.pid IS NOT NULL OR z.pid IS NOT NULL)) "
+            "FROM pg_stat_activity a "
+            "LEFT JOIN pg_stat_progress_vacuum v ON v.pid = a.pid "
+            "LEFT JOIN pg_stat_progress_analyze z ON z.pid = a.pid "
+            "WHERE a.pid IN ({0})"
+        ).format(SQL(", ").join([Placeholder()] * len(pids))), pids, silent=True):
+            if query == "<insufficient privilege>":
+                query = None
+            sessions[pid] = (user, app, client, state, age, query, autovacuum)
+        return sessions
+
+    def _wraparound_vacuum_due(self, tablename):
+        """
+        Whether autovacuum would process ``tablename`` to prevent transaction ID
+        or multixact wraparound, judged from the table's freeze ages as
+        autovacuum itself judges them.  Used when the vacuum's own description,
+        which says so directly, is hidden from this role.
+        """
+        # A table's autovacuum_*freeze_max_age storage parameter can only
+        # lower the server-wide setting.
+        reloption = SQL(
+            "(SELECT split_part(o, '=', 2)::bigint FROM unnest(c.reloptions) o "
+            "WHERE split_part(o, '=', 1) = {0})"
+        )
+        cur = self._execute(SQL(
+            "SELECT age(c.relfrozenxid) > LEAST("
+            "current_setting('autovacuum_freeze_max_age')::bigint, {0}) "
+            "OR mxid_age(c.relminmxid) > LEAST("
+            "current_setting('autovacuum_multixact_freeze_max_age')::bigint, {1}) "
+            "FROM pg_class c WHERE c.oid = to_regclass(%s)"
+        ).format(
+            reloption.format(Literal("autovacuum_freeze_max_age")),
+            reloption.format(Literal("autovacuum_multixact_freeze_max_age")),
+        ), [tablename], silent=True)
+        row = cur.fetchone()
+        return bool(row and row[0])
 
     def _break_stats(self):
         """
