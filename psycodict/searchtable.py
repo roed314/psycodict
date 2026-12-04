@@ -43,6 +43,27 @@ def _qualify(frag, tablename):
         return frag
 
 
+def _snapshot(value):
+    """
+    A copy of the query parameter ``value`` that later changes to ``value``
+    do not reach, for a query that runs after the call that made it.
+
+    A ``memoryview``, which ``deepcopy`` cannot copy, becomes ``bytes``, which
+    psycopg passes as ``bytea`` in the same way.  Any other value that
+    ``deepcopy`` cannot copy is used as it is.
+    """
+    if isinstance(value, memoryview):
+        return value.tobytes()
+    if type(value) in (list, tuple):
+        return type(value)(_snapshot(v) for v in value)
+    if type(value) is dict:
+        return {k: _snapshot(v) for k, v in value.items()}
+    try:
+        return deepcopy(value)
+    except TypeError:
+        return value
+
+
 class PostgresSearchTable(PostgresTable):
     """
     A single search table, as returned by ``db.<tablename>``: the interface
@@ -827,11 +848,11 @@ class PostgresSearchTable(PostgresTable):
         A function of no arguments that runs ``selecter`` with a server-side
         cursor, for ``_search_iterator`` to call on its first step.
 
-        ``values`` is copied now, since it can hold lists and dicts the caller
-        passed in the query, so changing those before the first step does not
-        change the query.
+        ``values`` is copied now, since it can hold lists, dicts and buffers
+        the caller passed in the query, so changing those before the first
+        step does not change the query.
         """
-        values = deepcopy(values)
+        values = _snapshot(values)
         return lambda: self._execute(selecter, values, buffered=True, **kwds)
 
     def _search_iterator(self, cur, search_cols, projection, query="", silent=False):

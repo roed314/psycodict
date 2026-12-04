@@ -704,10 +704,12 @@ def test_unstarted_random_sample_opens_no_transaction(filled_table, mode):
 
 def test_unlimited_search_keeps_the_parameters_of_the_call(filled_table):
     # Each query runs on its iterator's first step, after the caller has
-    # reused the lists and dicts it passed: here, rewritten to match row 4.
+    # reused the lists, dicts and buffers it passed: here, rewritten to match
+    # row 4.
     allowed = [3]
     vec = [3, 4, 3]
     doc = {"a": [3, 6], "s": "v3", "nested": {"k": 0}}
+    buf = bytearray([3])
     info = {}
     its = [
         filled_table.search({"n": {"$in": allowed}}, "n", info=info),
@@ -715,14 +717,17 @@ def test_unlimited_search_keeps_the_parameters_of_the_call(filled_table):
         filled_table.search({"data": doc}, "n"),
         filled_table.search({}, "n", raw="n = ANY(%s)", raw_values=[allowed]),
         filled_table.random_sample(0.99, {"n": {"$in": allowed}}, "n", mode="bernoulli", repeatable=0),
+        filled_table.search({}, "n", raw="n = get_byte(%s, 0)", raw_values=[memoryview(buf)]),
+        filled_table.search({}, "n", raw="n = get_byte((%s)[1], 0)", raw_values=[[memoryview(buf)]]),
     ]
     allowed[:] = [4]
     vec[:] = [4, 5, 4]
     doc["a"][:] = [4, 8]
     doc["s"] = "v4"
     doc["nested"]["k"] = 1
+    buf[0] = 4
     assert info["number"] == 1
-    assert [list(it) for it in its] == [[3]] * 5
+    assert [list(it) for it in its] == [[3]] * len(its)
 
 
 def test_unlimited_search_validates_on_the_call(filled_table):
