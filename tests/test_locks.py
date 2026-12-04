@@ -209,9 +209,9 @@ def test_share_update_exclusive_of_a_client_is_waited_for(db, empty_table):
 
 
 @pytest.mark.parametrize("query, cancelable", [
-    ("autovacuum: VACUUM public.t", True),
-    ("autovacuum: ANALYZE public.t", True),
-    ("autovacuum: VACUUM public.t (to prevent wraparound)", False),
+    ("autovacuum: VACUUM public.{}", True),
+    ("autovacuum: ANALYZE public.{}", True),
+    ("autovacuum: VACUUM public.{} (to prevent wraparound)", False),
 ])
 def test_check_locks_lets_autovacuum_be_canceled(db, empty_table, monkeypatch, capsys, query, cancelable):
     name = empty_table.search_table
@@ -221,7 +221,7 @@ def test_check_locks_lets_autovacuum_be_canceled(db, empty_table, monkeypatch, c
         pid = conn.info.backend_pid
         monkeypatch.setattr(
             empty_table, "_lock_sessions",
-            lambda pids: {pid: (None, None, None, None, None, query, True)},
+            lambda pids: {pid: (None, None, None, None, None, query.format(name), True)},
         )
         if cancelable:
             assert empty_table._check_locks("file_update") is None
@@ -286,6 +286,48 @@ def test_hidden_autovacuum_that_does_not_give_way_is_reported(
         )
         with pytest.raises(LockError, match="pid %s: ShareUpdateExclusiveLock held by an autovacuum that did not give way" % pid):
             empty_table._check_locks("file_update")
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+@pytest.mark.parametrize("query", [
+    # clipped by a track_activity_query_size of 100 bytes
+    "autovacuum: VACUUM ANALYZE public.{} (to prevent wra",
+    "autovacuum: VACUUM public.{}_other",
+])
+def test_autovacuum_described_without_this_table_is_probed(db, empty_table, monkeypatch, query):
+    name = empty_table.search_table
+    conn = raw_connection()
+    try:
+        conn.execute('LOCK TABLE "%s" IN SHARE UPDATE EXCLUSIVE MODE' % name)
+        pid = conn.info.backend_pid
+        monkeypatch.setattr(
+            empty_table, "_lock_sessions",
+            lambda pids: {pid: (None, None, None, None, None, query.format(name), True)},
+        )
+        probed = []
+        monkeypatch.setattr(empty_table, "_autovacuum_yields", lambda tablename: probed.append(tablename))
+        with pytest.raises(LockError, match="pid %s: ShareUpdateExclusiveLock held by an autovacuum that did not give way" % pid):
+            empty_table._check_locks("file_update")
+        assert probed == [name]
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+def test_lock_error_inside_delay_commit_describes_the_current_statement(db, empty_table):
+    name = empty_table.search_table
+    conn = raw_connection()
+    try:
+        conn.execute("SELECT 'before the lock'")
+        with DelayCommit(db):
+            # reads pg_stat_activity, which then stays cached in this transaction
+            empty_table._check_locks("file_update")
+            conn.execute('SELECT count(*) FROM "%s"' % name)
+            with pytest.raises(LockError) as err:
+                empty_table._check_locks("file_update")
+        assert 'last statement: SELECT count(*) FROM "%s"' % name in str(err.value)
     finally:
         conn.rollback()
         conn.close()

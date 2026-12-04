@@ -350,9 +350,9 @@ hardening standalone use; the highlights:
   an autovacuum that a lock request waits on, so `update_from_file`,
   column changes and the other operations that treat every lock as a
   conflict now go ahead after a note.  An anti-wraparound vacuum, which
-  Postgres does not cancel, is still reported; a role that may not see which
-  kind a vacuum is finds out with a lock request of a few seconds that
-  readers and writers do not wait behind. (#151)
+  Postgres does not cancel, is still reported; when a vacuum's description
+  does not say which kind it is, a lock request of a few seconds that readers
+  and writers do not wait behind finds out. (#151)
 
 ### Release candidates
 

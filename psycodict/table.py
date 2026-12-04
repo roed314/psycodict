@@ -1186,7 +1186,7 @@ class PostgresTable(PostgresBase):
         - ``tablename`` -- the table the locks are on
         - ``locks`` -- pairs ``(locktype, pid)``, as returned by ``_table_locked``
         - ``probe`` -- whether to find out, with ``_autovacuum_yields``, if
-          Postgres cancels an autovacuum whose description this role may not see
+          Postgres cancels an autovacuum whose description does not say
 
         OUTPUT:
 
@@ -1211,17 +1211,19 @@ class PostgresTable(PostgresBase):
                 continue
             user, app, client, state, age, query, autovacuum = sessions[pid]
             if autovacuum:
-                # hidden from this role, or empty when track_activities is off
-                if not query:
-                    unknown.append((locktype, pid))
-                elif "to prevent wraparound" in query:
+                # The description ends with the table being processed, unless
+                # it is hidden from this role, empty (track_activities is off)
+                # or clipped (track_activity_query_size).
+                if query and query.endswith(".%s (to prevent wraparound)" % tablename):
                     waits.append(
                         "pid %s: %s held by an anti-wraparound autovacuum, "
                         "which Postgres does not cancel; wait for it to finish"
                         % (pid, locktype)
                     )
-                else:
+                elif query and query.endswith("." + tablename):
                     cancelable.add(pid)
+                else:
+                    unknown.append((locktype, pid))
                 continue
             line = "pid %s: %s held by %s" % (pid, locktype, user or "another role")
             if app:
@@ -1276,6 +1278,9 @@ class PostgresTable(PostgresBase):
         transaction_age, query, autovacuum)``.  Fields this role may not see
         are None.
         """
+        # pg_stat_activity is read once per transaction, so inside DelayCommit
+        # it could predate the locks being described
+        self._execute(SQL("SELECT pg_stat_clear_snapshot()"), silent=True)
         sessions = {}
         for pid, user, app, client, state, age, query, autovacuum in self._execute(SQL(
             "SELECT a.pid, a.usename, a.application_name, host(a.client_addr), a.state, "
@@ -1300,8 +1305,8 @@ class PostgresTable(PostgresBase):
         """
         Whether an autovacuum holding a lock on ``tablename`` gives way to a
         lock request, which Postgres makes it do unless it is preventing
-        wraparound.  Used when this role may not see the vacuum's
-        description, which says which it is.
+        wraparound.  Used when the vacuum's description, which says which it
+        is, is hidden from this role, empty or clipped.
 
         The request is for SHARE UPDATE EXCLUSIVE, which conflicts with a
         vacuum but not with readers or writers, is given up after twice

@@ -124,7 +124,7 @@ LockError: Table nf_fields is locked by other sessions:
 Wait for these locks to be released, or end a session with SELECT pg_terminate_backend(pid), and try again.
 ```
 
-Locks held by autovacuum are not refused.  When a lock request waits on an autovacuum for `deadlock_timeout`, Postgres cancels the autovacuum, so the operation prints a note and goes ahead.  An anti-wraparound vacuum is the exception, since Postgres does not cancel it, and it is reported like any other holder.  A role without `pg_read_all_stats` cannot see which kind of vacuum it is, so `_check_locks` requests a SHARE UPDATE EXCLUSIVE lock, which readers and writers do not wait behind, and reports the vacuum if it has not given way within twice `deadlock_timeout` plus a second.
+Locks held by autovacuum are not refused.  When a lock request waits on an autovacuum for `deadlock_timeout`, Postgres cancels the autovacuum, so the operation prints a note and goes ahead.  An anti-wraparound vacuum is the exception, since Postgres does not cancel it, and it is reported like any other holder.  When the vacuum's description does not say which kind it is (a role without `pg_read_all_stats` may not see it, and the server's settings can leave it empty or clipped), `_check_locks` requests a SHARE UPDATE EXCLUSIVE lock, which readers and writers do not wait behind, and reports the vacuum if it has not given way within twice `deadlock_timeout` plus a second.
 
 Use [`db.show_locks()`](#operational-tips) to see who holds what, and resolve the conflict before retrying.
 
