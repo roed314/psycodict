@@ -19,6 +19,7 @@ import re
 from bisect import bisect
 from functools import partial
 
+from psycopg.errors import LockNotAvailable
 from psycopg.sql import SQL, Identifier, Placeholder, Literal
 
 from .encoding import Json, check_copy_sep, copy_dumps
@@ -1167,7 +1168,7 @@ class PostgresTable(PostgresBase):
         else:
             locktypes = "all"
         tablename = self.search_table + suffix
-        waits = self._lock_holders(tablename, self._table_locked(tablename, locktypes))
+        waits = self._lock_holders(tablename, self._table_locked(tablename, locktypes), probe=True)
         if waits:
             raise LockError(
                 "Table %s is locked by other sessions:\n%s\nWait for these "
@@ -1176,7 +1177,7 @@ class PostgresTable(PostgresBase):
                 % (tablename, "\n".join("  " + line for line in waits))
             )
 
-    def _lock_holders(self, tablename, locks):
+    def _lock_holders(self, tablename, locks, probe=False):
         """
         Describe the sessions holding the given locks, for ``_check_locks``.
 
@@ -1184,6 +1185,8 @@ class PostgresTable(PostgresBase):
 
         - ``tablename`` -- the table the locks are on
         - ``locks`` -- pairs ``(locktype, pid)``, as returned by ``_table_locked``
+        - ``probe`` -- whether to find out, with ``_autovacuum_yields``, if
+          Postgres cancels an autovacuum whose description this role may not see
 
         OUTPUT:
 
@@ -1199,41 +1202,33 @@ class PostgresTable(PostgresBase):
         if not locks:
             return []
         sessions = self._lock_sessions(sorted({pid for _, pid in locks}))
-        wraparound_due = None
-        noted = set()
         waits = []
+        cancelable = set()
+        unknown = []
         for locktype, pid in locks:
             if pid not in sessions:
                 # the session ended between the two queries
                 continue
             user, app, client, state, age, query, autovacuum = sessions[pid]
             if autovacuum:
-                if query is not None:
-                    wraparound = "to prevent wraparound" in query
-                else:
-                    if wraparound_due is None:
-                        wraparound_due = self._wraparound_vacuum_due(tablename)
-                    wraparound = wraparound_due
-                if wraparound:
+                # hidden from this role, or empty when track_activities is off
+                if not query:
+                    unknown.append((locktype, pid))
+                elif "to prevent wraparound" in query:
                     waits.append(
                         "pid %s: %s held by an anti-wraparound autovacuum, "
                         "which Postgres does not cancel; wait for it to finish"
                         % (pid, locktype)
                     )
-                elif pid not in noted:
-                    noted.add(pid)
-                    print(
-                        "Note: autovacuum (pid %s) is processing %s; Postgres "
-                        "cancels it if this operation has to wait for it."
-                        % (pid, tablename)
-                    )
+                else:
+                    cancelable.add(pid)
                 continue
             line = "pid %s: %s held by %s" % (pid, locktype, user or "another role")
+            if app:
+                line += " (%s)" % app
             if state is None and query is None:
                 waits.append(line + " (pg_read_all_stats is needed to see more of this session)")
                 continue
-            if app:
-                line += " (%s)" % app
             if client:
                 line += " from %s" % client
             line += ", %s" % state
@@ -1247,6 +1242,31 @@ class PostgresTable(PostgresBase):
                     query = query[:200] + "..."
                 line += "; last statement: %s" % query
             waits.append(line)
+        unknown_pids = sorted({pid for _, pid in unknown})
+        if unknown and probe and not waits:
+            if self._autovacuum_yields(tablename):
+                for pid in unknown_pids:
+                    print("Note: the autovacuum of %s (pid %s) gave way to this operation." % (tablename, pid))
+            else:
+                for locktype, pid in unknown:
+                    waits.append(
+                        "pid %s: %s held by an autovacuum that did not give way "
+                        "to a lock request, so it is probably preventing "
+                        "wraparound, which Postgres does not cancel; wait for "
+                        "it to finish" % (pid, locktype)
+                    )
+            unknown_pids = []
+        for pid in sorted(cancelable):
+            print(
+                "Note: autovacuum (pid %s) is processing %s; Postgres "
+                "cancels it if this operation has to wait for it." % (pid, tablename)
+            )
+        for pid in unknown_pids:
+            print(
+                "Note: autovacuum (pid %s) is processing %s; Postgres "
+                "cancels it if this operation has to wait for it, unless it "
+                "is preventing wraparound." % (pid, tablename)
+            )
         return waits
 
     def _lock_sessions(self, pids):
@@ -1276,31 +1296,29 @@ class PostgresTable(PostgresBase):
             sessions[pid] = (user, app, client, state, age, query, autovacuum)
         return sessions
 
-    def _wraparound_vacuum_due(self, tablename):
+    def _autovacuum_yields(self, tablename):
         """
-        Whether autovacuum would process ``tablename`` to prevent transaction ID
-        or multixact wraparound, judged from the table's freeze ages as
-        autovacuum itself judges them.  Used when the vacuum's own description,
-        which says so directly, is hidden from this role.
+        Whether an autovacuum holding a lock on ``tablename`` gives way to a
+        lock request, which Postgres makes it do unless it is preventing
+        wraparound.  Used when this role may not see the vacuum's
+        description, which says which it is.
+
+        The request is for SHARE UPDATE EXCLUSIVE, which conflicts with a
+        vacuum but not with readers or writers, is given up after twice
+        ``deadlock_timeout`` plus a second, and is released before returning.
+        Postgres cancels the vacuum when it gives way.
         """
-        # A table's autovacuum_*freeze_max_age storage parameter can only
-        # lower the server-wide setting.
-        reloption = SQL(
-            "(SELECT split_part(o, '=', 2)::bigint FROM unnest(c.reloptions) o "
-            "WHERE split_part(o, '=', 1) = {0})"
-        )
-        cur = self._execute(SQL(
-            "SELECT age(c.relfrozenxid) > LEAST("
-            "current_setting('autovacuum_freeze_max_age')::bigint, {0}) "
-            "OR mxid_age(c.relminmxid) > LEAST("
-            "current_setting('autovacuum_multixact_freeze_max_age')::bigint, {1}) "
-            "FROM pg_class c WHERE c.oid = to_regclass(%s)"
-        ).format(
-            reloption.format(Literal("autovacuum_freeze_max_age")),
-            reloption.format(Literal("autovacuum_multixact_freeze_max_age")),
-        ), [tablename], silent=True)
-        row = cur.fetchone()
-        return bool(row and row[0])
+        try:
+            with self.conn.transaction(force_rollback=True):
+                with self.conn.cursor() as cur:
+                    cur.execute(SQL(
+                        "SELECT set_config('lock_timeout', (2 * setting::int + 1000)::text, true) "
+                        "FROM pg_settings WHERE name = 'deadlock_timeout'"
+                    ))
+                    cur.execute(SQL("LOCK TABLE {0} IN SHARE UPDATE EXCLUSIVE MODE").format(Identifier(tablename)))
+        except LockNotAvailable:
+            return False
+        return True
 
     def _break_stats(self):
         """

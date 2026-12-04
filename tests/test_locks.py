@@ -12,8 +12,11 @@ import time
 
 import psycopg
 import pytest
+from psycopg.pq import TransactionStatus
+from psycopg.sql import SQL
 
-from psycodict.utils import LockError
+from conftest import sample_row
+from psycodict.utils import DelayCommit, LockError
 
 
 def raw_connection():
@@ -209,8 +212,6 @@ def test_share_update_exclusive_of_a_client_is_waited_for(db, empty_table):
     ("autovacuum: VACUUM public.t", True),
     ("autovacuum: ANALYZE public.t", True),
     ("autovacuum: VACUUM public.t (to prevent wraparound)", False),
-    # hidden from this role: decided from the freeze age of a new table
-    (None, True),
 ])
 def test_check_locks_lets_autovacuum_be_canceled(db, empty_table, monkeypatch, capsys, query, cancelable):
     name = empty_table.search_table
@@ -233,20 +234,97 @@ def test_check_locks_lets_autovacuum_be_canceled(db, empty_table, monkeypatch, c
         conn.close()
 
 
-def test_wraparound_check_reads_only_freeze_ages(db, empty_table):
+@pytest.fixture
+def short_deadlock_timeout(db):
+    # The probe of an autovacuum waits for twice deadlock_timeout plus a
+    # second; only a superuser may shorten it.
+    try:
+        db._execute(SQL("SET deadlock_timeout = '100ms'"))
+    except psycopg.errors.InsufficientPrivilege:
+        yield
+        return
+    yield
+    db._execute(SQL("RESET deadlock_timeout"))
+
+
+# An autovacuum's description is hidden from roles without pg_read_all_stats,
+# and empty when track_activities is off.  The holder below stands in for it.
+@pytest.mark.parametrize("query", [None, ""])
+def test_hidden_autovacuum_that_gives_way_is_not_a_conflict(db, empty_table, monkeypatch, capsys, query):
     name = empty_table.search_table
-    assert empty_table._wraparound_vacuum_due(name) is False
     conn = raw_connection()
     try:
-        # the other storage parameters are not numbers
-        conn.execute(
-            'ALTER TABLE "%s" SET (fillfactor = 90, autovacuum_enabled = false, '
-            "autovacuum_freeze_max_age = 100000)" % name
+        conn.execute('LOCK TABLE "%s" IN SHARE UPDATE EXCLUSIVE MODE' % name)
+        pid = conn.info.backend_pid
+        monkeypatch.setattr(
+            empty_table, "_lock_sessions",
+            lambda pids: {pid: (None, None, None, None, None, query, True)},
         )
-        conn.commit()
+        release = threading.Timer(0.3, conn.rollback)
+        release.start()
+        try:
+            assert empty_table._check_locks("file_update") is None
+        finally:
+            release.join()
+        assert "(pid %s) gave way" % pid in capsys.readouterr().out
+        assert empty_table._db.conn.info.transaction_status == TransactionStatus.IDLE
     finally:
         conn.close()
-    assert empty_table._wraparound_vacuum_due(name) is False
+
+
+@pytest.mark.parametrize("query", [None, ""])
+def test_hidden_autovacuum_that_does_not_give_way_is_reported(
+        db, empty_table, monkeypatch, short_deadlock_timeout, query):
+    name = empty_table.search_table
+    conn = raw_connection()
+    try:
+        conn.execute('LOCK TABLE "%s" IN SHARE UPDATE EXCLUSIVE MODE' % name)
+        pid = conn.info.backend_pid
+        monkeypatch.setattr(
+            empty_table, "_lock_sessions",
+            lambda pids: {pid: (None, None, None, None, None, query, True)},
+        )
+        with pytest.raises(LockError, match="pid %s: ShareUpdateExclusiveLock held by an autovacuum that did not give way" % pid):
+            empty_table._check_locks("file_update")
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+def test_autovacuum_probe_keeps_the_callers_transaction(db, empty_table):
+    name = empty_table.search_table
+    with DelayCommit(db):
+        empty_table.insert_many([sample_row(0)])
+        assert empty_table._autovacuum_yields(name)
+        held = db._execute(SQL(
+            "SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() "
+            "AND relation = %s::regclass AND mode = 'ShareUpdateExclusiveLock'"
+        ), [name], commit=False)
+        assert held.fetchone()[0] == 0
+    assert empty_table.count({}) == 1
+
+
+def test_lock_error_names_the_application_of_a_hidden_session(db, empty_table, monkeypatch):
+    # pg_stat_activity shows every session's application_name, even when it
+    # hides the state and query of another role's session
+    name = empty_table.search_table
+    conn = raw_connection()
+    try:
+        conn.execute('SELECT count(*) FROM "%s"' % name)
+        pid = conn.info.backend_pid
+        monkeypatch.setattr(
+            empty_table, "_lock_sessions",
+            lambda pids: {pid: (None, "lock-holder-test", None, None, None, None, False)},
+        )
+        with pytest.raises(LockError) as err:
+            empty_table._check_locks("file_update")
+        assert (
+            "pid %s: AccessShareLock held by another role (lock-holder-test) "
+            "(pg_read_all_stats is needed" % pid
+        ) in str(err.value)
+    finally:
+        conn.rollback()
+        conn.close()
 
 
 def test_show_blocked_ignores_compatible_bystanders(db, empty_table, capsys):
