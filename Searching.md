@@ -108,12 +108,22 @@ underlying query runs on a **server-side (named) cursor** created with
 batches of 2000 as the iterator is consumed, rather than all being materialized
 in the client.  Consequences you must design around:
 
-- The cursor is opened inside a transaction that stays open until the iterator
-  is exhausted (or explicitly closed / garbage-collected).  On exhaustion the
-  iterator closes the cursor and, if nothing else in the current context needs
-  committing, commits the connection to end the transaction.  A `limit=None`
-  iterator that you never finish consuming therefore leaves a cursor and
-  transaction open on the connection.
+- The cursor is declared on the iterator's first step, not by `search`
+  itself.  An iterator that is never started runs nothing and holds nothing;
+  `search` still validates the query when called, and copies its values, so
+  changing a list, dict or buffer you passed in afterward does not change the
+  query.
+  Errors from PostgreSQL (a value of the wrong type, a statement timeout) are
+  raised by the first step.
+- Once declared, the cursor lives in a transaction that stays open until the
+  iterator is exhausted (or explicitly closed / garbage-collected).  On
+  exhaustion the iterator closes the cursor and, if nothing else in the
+  current context needs committing, commits the connection to end the
+  transaction.  A `limit=None` iterator that you start but never finish
+  therefore leaves a cursor and transaction open on the connection, and the
+  transaction's ACCESS SHARE lock on the table makes writes from other
+  sessions that check every lock (`update_from_file`, for one) raise
+  `LockError` until it ends.
 - Because the cursor is declared `WITH HOLD`, it survives commits, so iteration
   is not invalidated by intervening commits on the same connection — but you
   should still consume such iterators promptly rather than interleaving other

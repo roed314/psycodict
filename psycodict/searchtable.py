@@ -11,6 +11,7 @@ is specified in QueryLanguage.md and the read API in Searching.md.
 """
 import random
 import time
+from copy import deepcopy
 from itertools import islice
 
 from psycopg import Cursor, ServerCursor
@@ -40,6 +41,27 @@ def _qualify(frag, tablename):
         return Identifier(tablename, frag._obj[-1])
     else:
         return frag
+
+
+def _snapshot(value):
+    """
+    A copy of the query parameter ``value`` that later changes to ``value``
+    do not reach, for a query that runs after the call that made it.
+
+    A ``memoryview``, which ``deepcopy`` cannot copy, becomes ``bytes``, which
+    psycopg passes as ``bytea`` in the same way.  Any other value that
+    ``deepcopy`` cannot copy is used as it is.
+    """
+    if isinstance(value, memoryview):
+        return value.tobytes()
+    if type(value) in (list, tuple):
+        return type(value)(_snapshot(v) for v in value)
+    if type(value) is dict:
+        return {k: _snapshot(v) for k, v in value.items()}
+    try:
+        return deepcopy(value)
+    except TypeError:
+        return value
 
 
 class PostgresSearchTable(PostgresTable):
@@ -821,13 +843,30 @@ class PostgresSearchTable(PostgresTable):
         else:
             return where + olo, values
 
+    def _deferred_execute(self, selecter, values, **kwds):
+        """
+        A function of no arguments that runs ``selecter`` with a server-side
+        cursor, for ``_search_iterator`` to call on its first step.
+
+        ``values`` is copied now, since it can hold lists, dicts and buffers
+        the caller passed in the query, so changing those before the first
+        step does not change the query.
+        """
+        values = _snapshot(values)
+        return lambda: self._execute(selecter, values, buffered=True, **kwds)
+
     def _search_iterator(self, cur, search_cols, projection, query="", silent=False):
         """
         Returns an iterator over the results in a cursor.
 
         INPUT:
 
-        - ``cur`` -- a psycopg cursor
+        - ``cur`` -- a psycopg cursor or a list of records, or a function of no
+          arguments returning a server-side cursor (see ``_deferred_execute``),
+          which is called on the iterator's first step.  Declaring a
+          server-side cursor opens a transaction that holds a lock on the table
+          until the iterator is exhausted or closed, so passing a function
+          means that an iterator nobody starts holds nothing.
         - ``search_cols`` -- the columns in the results
         - ``projection`` -- the projection requested.
         - ``query`` -- the dictionary specifying the query (optional, only used for slow query print statements)
@@ -839,6 +878,8 @@ class PostgresSearchTable(PostgresTable):
         Otherwise, an iterator that yields dictionaries with keys
         from ``search_cols``.
         """
+        if callable(cur):
+            cur = cur()
         total = 0
         t = time.time()
         try:
@@ -1144,13 +1185,10 @@ class PostgresSearchTable(PostgresTable):
             else:
                 qstr, values = built
                 selecter = SQL("SELECT {0} FROM {1}{2}").format(cols, tbl, qstr)
-            return self._execute(
-                selecter,
-                values,
-                silent=silent,
-                buffered=(lim is None),
-                slow_note=(self.search_table, "analyze", Q, repr(projection), lim, off),
-            )
+            slow_note = (self.search_table, "analyze", Q, repr(projection), lim, off)
+            if lim is None:
+                return self._deferred_execute(selecter, values, silent=silent, slow_note=slow_note)
+            return self._execute(selecter, values, silent=silent, slow_note=slow_note)
 
         def trim_results(it, lim, off, projection):
             for rec in islice(it, off, lim + off):
@@ -1214,17 +1252,18 @@ class PostgresSearchTable(PostgresTable):
                         nres = min(total, self._count_cutoff)
 
         if not split_ors:  # also handle the case len(queries) == 1
-            if nres is not None or limit is None:
-                prelimit = limit
-            else:
-                prelimit = max(limit, self._count_cutoff - offset)
-            cur = run_one_query(query, prelimit, offset)
             if limit is None:
+                execute = run_one_query(query, None, offset)
                 if info is not None:
                     # caller is requesting count data; search-page counts are
                     # the ones worth caching, so record them
                     info["number"] = self.count(query, record=True)
-                return self._search_iterator(cur, search_cols, projection, query=query, silent=silent)
+                return self._search_iterator(execute, search_cols, projection, query=query, silent=silent)
+            if nres is not None:
+                prelimit = limit
+            else:
+                prelimit = max(limit, self._count_cutoff - offset)
+            cur = run_one_query(query, prelimit, offset)
             if nres is None:
                 exact_count = cur.rowcount < prelimit and (offset == 0 or cur.rowcount > 0)
                 nres = offset + cur.rowcount
@@ -1462,17 +1501,13 @@ class PostgresSearchTable(PostgresTable):
         search_cols, selecter, values = self._join_selecter(
             query, projection, join, limit=prelimit, offset=offset, sort=sort, sort_limit=limit
         )
-        cur = self._execute(
-            selecter,
-            values,
-            silent=silent,
-            buffered=(prelimit is None),
-            slow_note=(self.search_table, "analyze", query, repr(projection), prelimit, offset, "join=%s" % (join,)),
-        )
+        slow_note = (self.search_table, "analyze", query, repr(projection), prelimit, offset, "join=%s" % (join,))
         if limit is None:
+            execute = self._deferred_execute(selecter, values, silent=silent, slow_note=slow_note)
             if info is not None:
                 info["number"] = self._join_count(query, join)
-            return self._search_iterator(cur, search_cols, projection, query=query, silent=silent)
+            return self._search_iterator(execute, search_cols, projection, query=query, silent=silent)
+        cur = self._execute(selecter, values, silent=silent, slow_note=slow_note)
         exact_count = cur.rowcount < prelimit and (offset == 0 or cur.rowcount > 0)
         nres = offset + cur.rowcount
         # fetchmany(0) would fall back to arraysize and return a row
@@ -1751,8 +1786,10 @@ class PostgresSearchTable(PostgresTable):
             selecter = SQL(
                 "SELECT {0} FROM {1} TABLESAMPLE " + mode + "(%s){2}{3}"
             ).format(cols, Identifier(self.search_table), repeatable, qstr)
-            cur = self._execute(selecter, values, buffered=True)
-            return self._search_iterator(cur, search_cols, projection, query=query, silent=silent)
+            return self._search_iterator(
+                self._deferred_execute(selecter, values),
+                search_cols, projection, query=query, silent=silent,
+            )
 
     def copy_to_example(self, searchfile, id=None, sep="|"):
         """

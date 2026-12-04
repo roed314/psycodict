@@ -339,6 +339,19 @@ hardening standalone use; the highlights:
   Connect — no long-lived token is stored anywhere. (#113)
 - `CITATION.cff`, so GitHub renders a citation for the package. (#124)
 
+### Fixed after the first release candidates
+
+- **An unlimited search declares its cursor on the iterator's first step.**
+  `search(limit=None)`, `random_sample` and joined searches used to declare a
+  server-side cursor as soon as they were called, opening a transaction that
+  held ACCESS SHARE on the table until the iterator was exhausted.  An
+  iterator that was built and never started (a search abandoned for a better
+  one) therefore kept every operation that checks all locks, such as
+  `update_from_file` from another session, refusing with `LockError`, and the
+  connection's next commit materialized the abandoned result set.  The query
+  is now validated by the call, with its values copied, and run by the first
+  step, so errors from PostgreSQL are raised there. (#152)
+
 ### Release candidates
 
 1.0.0 is published as a sequence of release candidates first. `pip` ignores

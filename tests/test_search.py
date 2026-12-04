@@ -11,7 +11,10 @@ recomputed with the same expression the fixture uses.
 import logging
 from decimal import Decimal
 
+import psycopg
 import pytest
+from psycopg.pq import TransactionStatus
+from psycopg.sql import SQL
 
 from conftest import sample_row
 
@@ -659,6 +662,84 @@ def test_random_sample_repeatable(filled_table):
     first = list(filled_table.random_sample(0.5, projection="n", mode="bernoulli", repeatable=42))
     second = list(filled_table.random_sample(0.5, projection="n", mode="bernoulli", repeatable=42))
     assert first == second
+
+
+# ---------------------------------------------------------------------------
+# unlimited searches: the server-side cursor is declared on the first step
+# ---------------------------------------------------------------------------
+
+def in_transaction(table):
+    return table._db.conn.info.transaction_status != TransactionStatus.IDLE
+
+
+def test_unstarted_search_opens_no_transaction(filled_table):
+    # The cursor's transaction holds ACCESS SHARE on the table until the
+    # iterator ends, so an iterator that is never started must not open it.
+    it = filled_table.search({"n": {"$lt": 10}}, "n")
+    assert not in_transaction(filled_table)
+    assert list(it) == list(range(10))
+    assert not in_transaction(filled_table)
+
+
+def test_search_with_info_declares_no_cursor_before_the_first_step(filled_table):
+    # info's count commits, and committing with the cursor declared would
+    # materialize the whole result set into it
+    info = {}
+    it = filled_table.search({"n": {"$lt": 10}}, "n", info=info)
+    assert info["number"] == 10
+    cursors = filled_table._execute(SQL("SELECT count(*) FROM pg_cursors"))
+    assert cursors.fetchone()[0] == 0
+    assert list(it) == list(range(10))
+
+
+@pytest.mark.parametrize("mode", ["system", "bernoulli"])
+def test_unstarted_random_sample_opens_no_transaction(filled_table, mode):
+    # a ratio of 1 would hand over to search
+    it = filled_table.random_sample(0.99, projection="n", mode=mode, repeatable=0)
+    assert not in_transaction(filled_table)
+    sample = list(it)
+    assert sample and set(sample) <= set(range(200))
+    assert not in_transaction(filled_table)
+
+
+def test_unlimited_search_keeps_the_parameters_of_the_call(filled_table):
+    # Each query runs on its iterator's first step, after the caller has
+    # reused the lists, dicts and buffers it passed: here, rewritten to match
+    # row 4.
+    allowed = [3]
+    vec = [3, 4, 3]
+    doc = {"a": [3, 6], "s": "v3", "nested": {"k": 0}}
+    buf = bytearray([3])
+    info = {}
+    its = [
+        filled_table.search({"n": {"$in": allowed}}, "n", info=info),
+        filled_table.search({"vec": vec}, "n"),
+        filled_table.search({"data": doc}, "n"),
+        filled_table.search({}, "n", raw="n = ANY(%s)", raw_values=[allowed]),
+        filled_table.random_sample(0.99, {"n": {"$in": allowed}}, "n", mode="bernoulli", repeatable=0),
+        filled_table.search({}, "n", raw="n = get_byte(%s, 0)", raw_values=[memoryview(buf)]),
+        filled_table.search({}, "n", raw="n = get_byte((%s)[1], 0)", raw_values=[[memoryview(buf)]]),
+    ]
+    allowed[:] = [4]
+    vec[:] = [4, 5, 4]
+    doc["a"][:] = [4, 8]
+    doc["s"] = "v4"
+    doc["nested"]["k"] = 1
+    buf[0] = 4
+    assert info["number"] == 1
+    assert [list(it) for it in its] == [[3]] * len(its)
+
+
+def test_unlimited_search_validates_on_the_call(filled_table):
+    with pytest.raises(ValueError, match="not a column"):
+        filled_table.search({"no_such_column": 1})
+
+
+def test_unlimited_search_raises_database_errors_on_the_first_step(filled_table):
+    it = filled_table.search({"n": "not a number"})
+    with pytest.raises(psycopg.DataError):
+        next(it)
+    assert not in_transaction(filled_table)
 
 
 # ---------------------------------------------------------------------------
