@@ -1385,7 +1385,10 @@ class PostgresTable(PostgresBase):
             # deliberately reuses their _tmp versions when they exist.
             self._check_tmp_leftovers([self.search_table])
         logid = self._check_locks(logging["operation"], datafile=datafile)
-        logging["aborted"] = True
+        # Copied because the default dict is shared between calls.  The logid
+        # goes in now so that a failed update still tells _log_db_change which
+        # _check_locks record to release.
+        logging = dict(logging, logid=logid, aborted=True)
         try:
             sep = kwds.get("sep", "|")
             print("Updating %s from %s..." % (self.search_table, datafile))
@@ -1505,7 +1508,6 @@ class PostgresTable(PostgresBase):
                         self._set_ordered()
                 # Delete the temporary table used to load the data
                 drop_tmp()
-                logging["logid"] = logid
                 logging["aborted"] = False
                 print("Updated %s in %.3f secs" % (self.search_table, time.time() - now))
         finally:
