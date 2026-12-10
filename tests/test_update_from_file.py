@@ -92,3 +92,38 @@ def test_non_inplace_restat_keeps_counts_indexes(saving_table, tmp_path):
         assert saving_table._relation_exists(name), (
             "counts index %s missing after non-inplace restat update" % name
         )
+
+
+@pytest.fixture
+def hook_calls(saving_table, monkeypatch):
+    """
+    Stub the write hooks: ``_check_locks`` returns a fixed logid and every
+    ``_log_db_change`` call is recorded, the way a downstream override that
+    reserves resources in ``_check_locks`` would see them.
+    """
+    calls = []
+    monkeypatch.setattr(saving_table, "_check_locks", lambda *args, **kwds: 17)
+    monkeypatch.setattr(saving_table, "_log_db_change", lambda **kwds: calls.append(kwds))
+    return calls
+
+
+@pytest.mark.parametrize("inplace", [True, False])
+def test_failed_update_reports_its_logid(saving_table, hook_calls, tmp_path, inplace):
+    # label is not the first column, so the update fails after _check_locks.
+    datafile = str(tmp_path / "bad.txt")
+    with open(datafile, "w") as F:
+        F.write("flag|label\nboolean|text\n\nt|l0\n")
+    with pytest.raises(ValueError, match="must be the first column"):
+        saving_table.update_from_file(datafile, "label", inplace=inplace)
+    assert [(c["operation"], c["logid"], c["aborted"]) for c in hook_calls] == [("file_update", 17, True)]
+
+
+def test_update_reports_its_logid_and_keeps_default(saving_table, hook_calls, tmp_path):
+    import inspect
+
+    datafile = str(tmp_path / "flags.txt")
+    _write_flag_file(datafile, ["l0"], value=True)
+    saving_table.update_from_file(datafile, "label", inplace=True)
+    assert [(c["operation"], c["logid"], c["aborted"]) for c in hook_calls] == [("file_update", 17, False)]
+    default = inspect.signature(type(saving_table).update_from_file).parameters["logging"].default
+    assert default == {"operation": "file_update"}

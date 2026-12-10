@@ -339,6 +339,14 @@ hardening standalone use; the highlights:
   Connect — no long-lived token is stored anywhere. (#113)
 - `CITATION.cff`, so GitHub renders a citation for the package. (#124)
 
+### Fixed after the first release candidates
+
+- **A failed `update_from_file` (or `rewrite`) tells `_log_db_change` its
+  logid.** The logid used to be added only on success, so a `_check_locks`
+  override that reserves something for the update (LMFDB reserves disk space)
+  was never told to release it when the update raised.  The method also no
+  longer modifies its shared `logging` default. (#153)
+
 ### Release candidates
 
 1.0.0 is published as a sequence of release candidates first. `pip` ignores
